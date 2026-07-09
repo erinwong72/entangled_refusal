@@ -181,6 +181,8 @@ def run_residual_discovery(
         candidate = row_to_candidate(top_row)
         candidate["step"] = step
         candidate["cosine_to_prev"] = 0.0
+        candidate["next_best_local_intervention_score"] = float("nan")
+        candidate["residual_gain_ratio"] = float("nan")
         if previous_direction is not None:
             candidate["cosine_to_prev"] = F.cosine_similarity(
                 candidate["direction"].unsqueeze(0),
