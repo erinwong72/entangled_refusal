@@ -9,6 +9,7 @@ dataset/synthesized/*.csv
 *.bin
 *.safetensors
 .env
+.venv/
 .DS_Store
 *.jsonl
 Qwen*
