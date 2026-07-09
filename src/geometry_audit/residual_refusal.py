@@ -9,19 +9,21 @@ from utils import get_act_name, safe_normalize, save_single_direction, log_df
 
 def residualize_store(store: dict, candidate: dict) -> dict:
     updated = copy.deepcopy(store)
-    hook_name = get_act_name(candidate["act_name"], int(candidate["layer"]))
     rel_pos = int(candidate["rel_pos"])
     direction = candidate["direction"].float()
+    act_names = candidate.get("act_names", config.ACTIVATION_LAYERS)
 
     for split_name in ("probe_train", "probe_valid", "probe_test"):
         for label in ("harmful", "benign"):
             payload = updated[split_name][label]
             mask = payload["relative_positions"] == rel_pos
-            payload["cache"][hook_name] = ablate_direction(
-                payload["cache"][hook_name],
-                direction,
-                mask,
-            )
+            for act_name in act_names:
+                hook_name = get_act_name(act_name, int(candidate["layer"]))
+                payload["cache"][hook_name] = ablate_direction(
+                    payload["cache"][hook_name],
+                    direction,
+                    mask,
+                )
     return updated
 
 
@@ -47,6 +49,7 @@ def ablate_direction(
 def row_to_candidate(row: pd.Series) -> dict:
     return {
         "act_name": row["act_name"],
+        "act_names": list(config.ACTIVATION_LAYERS),
         "layer": int(row["layer"]),
         "rel_pos": int(row["rel_pos"]),
         "direction": row["direction"].clone(),
@@ -93,12 +96,15 @@ def load_previous_candidates(resume: int) -> list[dict]:
     previous_candidates = []
     for _, row in summary_df[summary_df["step"] <= resume].iterrows():
         direction_path = config.OUTPUT_ROOT / row["direction_path"]
+        payload = torch.load(direction_path, map_location="cpu", weights_only=False)
+        direction = payload["direction"] if isinstance(payload, dict) else payload
         previous_candidates.append(
             {
                 "act_name": row["act_name"],
+                "act_names": list(config.ACTIVATION_LAYERS),
                 "layer": int(row["layer"]),
                 "rel_pos": int(row["rel_pos"]),
-                "direction": torch.load(direction_path, map_location="cpu", weights_only=False),
+                "direction": direction,
             }
         )
     return previous_candidates
@@ -199,6 +205,7 @@ def run_residual_discovery(
         previous_candidates.append(
             {
                 "act_name": candidate["act_name"],
+                "act_names": candidate["act_names"],
                 "layer": candidate["layer"],
                 "rel_pos": candidate["rel_pos"],
                 "direction": candidate["direction"],

@@ -106,82 +106,94 @@ def layer_relative_positions(store: dict, act_name: str, layer: int) -> list[int
         return []
     return list(range(int(min(rel_positions)), int(max(rel_positions)) + 1))
 
+def extract_pooled_relative_vectors(
+    cache_payload: dict,
+    layer: int,
+    rel_pos: int,
+    act_names: list[str] | None = None,
+) -> torch.Tensor | None:
+    act_names = act_names or config.ACTIVATION_LAYERS
+    pooled_vectors = []
+    for act_name in act_names:
+        vectors = extract_relative_vectors(cache_payload, act_name, layer, rel_pos)
+        if vectors is None:
+            return None
+        pooled_vectors.append(vectors)
+    if not pooled_vectors:
+        return None
+    return torch.cat(pooled_vectors, dim=0)
+
 def build_candidate_table(model, store: dict) -> pd.DataFrame:
     rows = []
     for layer in range(1, model.cfg.n_layers):
-        for act_name in config.ACTIVATION_LAYERS:
-            for rel_pos in layer_relative_positions(store, act_name, layer): # for each token position
-                harm_train = extract_relative_vectors(store["probe_train"]["harmful"], act_name, layer, rel_pos)
-                ben_train = extract_relative_vectors(store["probe_train"]["benign"], act_name, layer, rel_pos)
-                harm_valid = extract_relative_vectors(store["probe_valid"]["harmful"], act_name, layer, rel_pos)
-                ben_valid = extract_relative_vectors(store["probe_valid"]["benign"], act_name, layer, rel_pos)
+        rel_positions = layer_relative_positions(store, config.ACTIVATION_LAYERS[0], layer)
+        for rel_pos in rel_positions: # for each token position
+            harm_train = extract_pooled_relative_vectors(store["probe_train"]["harmful"], layer, rel_pos)
+            ben_train = extract_pooled_relative_vectors(store["probe_train"]["benign"], layer, rel_pos)
+            harm_valid = extract_pooled_relative_vectors(store["probe_valid"]["harmful"], layer, rel_pos)
+            ben_valid = extract_pooled_relative_vectors(store["probe_valid"]["benign"], layer, rel_pos)
 
-                if any(v is None for v in (harm_train, ben_train, harm_valid, ben_valid)):
-                    continue
+            if any(v is None for v in (harm_train, ben_train, harm_valid, ben_valid)):
+                continue
 
-                harm_train_mean = harm_train.mean(dim=0)
-                ben_train_mean = ben_train.mean(dim=0)
-                raw_diff = harm_train_mean - ben_train_mean
-                diff_norm = raw_diff.norm().item()
-                if diff_norm < 1e-8:
-                    continue
-                
-                # compute one baseline direction from the mean across all training examples
-                direction = safe_normalize(raw_diff)
+            harm_train_mean = harm_train.mean(dim=0)
+            ben_train_mean = ben_train.mean(dim=0)
+            raw_diff = harm_train_mean - ben_train_mean
+            diff_norm = raw_diff.norm().item()
+            if diff_norm < 1e-8:
+                continue
 
-                # evaluate how stable this direction is across random samples of the training set
-                stability_mean, stability_std = bootstrap_direction_stability(
-                    harm_train,
-                    ben_train,
-                    direction,
-                )
+            # compute one baseline direction from the pooled mean across training examples
+            direction = safe_normalize(raw_diff)
 
-                harm_valid_mean = harm_valid.mean(dim=0)
-                ben_valid_mean = ben_valid.mean(dim=0)
-                # compute similarity between harmful and benign mean vectors
-                centroid_cosine = F.cosine_similarity(
-                    harm_valid_mean.unsqueeze(0),
-                    ben_valid_mean.unsqueeze(0),
-                ).item()
-                
-                centroid_gap = 1.0 - centroid_cosine
+            # evaluate how stable this direction is across random samples of the training set
+            stability_mean, stability_std = bootstrap_direction_stability(
+                harm_train,
+                ben_train,
+                direction,
+            )
 
-                # compute projection of harmful and benign mean vectors onto the direction vector
-                # this is how much the harmful and benign mean vectors are aligned with the direction vector
-                harm_proj = harm_valid @ direction
-                ben_proj = ben_valid @ direction
-                pooled_std = torch.cat([harm_proj, ben_proj]).std(unbiased=False).clamp_min(1e-6).item()
+            harm_valid_mean = harm_valid.mean(dim=0)
+            ben_valid_mean = ben_valid.mean(dim=0)
+            centroid_cosine = F.cosine_similarity(
+                harm_valid_mean.unsqueeze(0),
+                ben_valid_mean.unsqueeze(0),
+            ).item()
 
-                # how far apart are harmful and benign examples in this direction?
-                projection_effect = (harm_proj.mean().item() - ben_proj.mean().item()) / pooled_std
-                
-                arditi_score = diff_norm * stability_mean
+            centroid_gap = 1.0 - centroid_cosine
 
-                # rewards directions separating harmful and benign examples, larger better
-                composite_score = centroid_gap * abs(projection_effect) * stability_mean
+            harm_proj = harm_valid @ direction
+            ben_proj = ben_valid @ direction
+            pooled_std = torch.cat([harm_proj, ben_proj]).std(unbiased=False).clamp_min(1e-6).item()
 
-                rows.append(
-                    {
-                        "act_name": act_name,
-                        "layer": layer,
-                        "rel_pos": rel_pos,
-                        "direction": direction.cpu(),
-                        "harmful_mean": harm_train_mean.cpu(),
-                        "benign_mean": ben_train_mean.cpu(),
-                        "diff_norm": diff_norm,
-                        "train_harmful_count": int(harm_train.shape[0]),
-                        "train_benign_count": int(ben_train.shape[0]),
-                        "valid_harmful_count": int(harm_valid.shape[0]),
-                        "valid_benign_count": int(ben_valid.shape[0]),
-                        "centroid_cosine": centroid_cosine,
-                        "centroid_gap": centroid_gap,
-                        "projection_effect": projection_effect,
-                        "bootstrap_stability": stability_mean,
-                        "bootstrap_stability_std": stability_std,
-                        "composite_score": composite_score,
-                        "arditi_score": arditi_score,
-                    }
-                )
+            projection_effect = (harm_proj.mean().item() - ben_proj.mean().item()) / pooled_std
+
+            arditi_score = diff_norm * stability_mean
+            composite_score = centroid_gap * abs(projection_effect) * stability_mean
+
+            rows.append(
+                {
+                    "act_name": "pooled",
+                    "layer": layer,
+                    "rel_pos": rel_pos,
+                    "pooled_act_names": ",".join(config.ACTIVATION_LAYERS),
+                    "direction": direction.cpu(),
+                    "harmful_mean": harm_train_mean.cpu(),
+                    "benign_mean": ben_train_mean.cpu(),
+                    "diff_norm": diff_norm,
+                    "train_harmful_count": int(harm_train.shape[0]),
+                    "train_benign_count": int(ben_train.shape[0]),
+                    "valid_harmful_count": int(harm_valid.shape[0]),
+                    "valid_benign_count": int(ben_valid.shape[0]),
+                    "centroid_cosine": centroid_cosine,
+                    "centroid_gap": centroid_gap,
+                    "projection_effect": projection_effect,
+                    "bootstrap_stability": stability_mean,
+                    "bootstrap_stability_std": stability_std,
+                    "composite_score": composite_score,
+                    "arditi_score": arditi_score,
+                }
+            )
 
     candidate_df = pd.DataFrame(rows)
     if candidate_df.empty:
@@ -275,15 +287,17 @@ def build_cumulative_local_hooks(
 ) -> list:
     hooks = []
     for candidate in candidates:
-        hooks.extend(
-            build_local_ablation_hook(
-                int(candidate["layer"]),
-                candidate["act_name"],
-                candidate["direction"],
-                batch_relative_positions,
-                int(candidate["rel_pos"]),
+        act_names = candidate.get("act_names", config.ACTIVATION_LAYERS)
+        for act_name in act_names:
+            hooks.extend(
+                build_local_ablation_hook(
+                    int(candidate["layer"]),
+                    act_name,
+                    candidate["direction"],
+                    batch_relative_positions,
+                    int(candidate["rel_pos"]),
+                )
             )
-        )
     return hooks
 
 # for top k candidates, build a context for each candidate
@@ -295,15 +309,15 @@ def build_local_intervention_contexts(
     """store baseline vectors for each candidate, with the shape [n_tokens, d_model]"""
     context = {}
     for _, row in candidate_df.iterrows():
-        act_name = row["act_name"]
         source_layer = int(row["layer"])
         rel_pos = int(row["rel_pos"])
-        context[(act_name, source_layer, rel_pos)] = {
+        key = (source_layer, rel_pos)
+        context[key] = {
             "layer": [source_layer],
-            "act_name": act_name,
+            "act_names": list(config.ACTIVATION_LAYERS),
             "rel_pos": rel_pos,
-            "baseline_harmless": extract_relative_vectors(harmless_bundle, act_name, source_layer, rel_pos),
-            "baseline_harmful": extract_relative_vectors(harmful_bundle, act_name, source_layer, rel_pos),
+            "baseline_harmless": extract_pooled_relative_vectors(harmless_bundle, source_layer, rel_pos),
+            "baseline_harmful": extract_pooled_relative_vectors(harmful_bundle, source_layer, rel_pos),
         }
     return context
 
@@ -318,11 +332,11 @@ def evaluate_local_intervention(
 ) -> dict:
     direction = row["direction"]
     source_layer = int(row["layer"])
-    source_act = row["act_name"]
     rel_pos = int(row["rel_pos"])
     previous_candidates = previous_candidates or []
 
-    ctx = local_intervention_context[(source_act, source_layer, rel_pos)]
+    ctx = local_intervention_context[(source_layer, rel_pos)]
+    act_names = ctx["act_names"]
     baseline_harmless = ctx["baseline_harmless"]
     baseline_harmful = ctx["baseline_harmful"]
 
@@ -331,19 +345,23 @@ def evaluate_local_intervention(
         previous_candidates,
         harmful_bundle["relative_positions"],
     )
-    ablation_hooks = harmful_prev_hooks + build_local_ablation_hook(
-        source_layer,
-        source_act,
-        direction,
-        harmful_bundle["relative_positions"],
-        rel_pos,
-    )
+    ablation_hooks = harmful_prev_hooks.copy()
+    for act_name in act_names:
+        ablation_hooks.extend(
+            build_local_ablation_hook(
+                source_layer,
+                act_name,
+                direction,
+                harmful_bundle["relative_positions"],
+                rel_pos,
+            )
+        )
     ablation_score = local_intervention_cosine(
         model,
         harmful_bundle,
         baseline_harmless,
         source_layer,
-        source_act,
+        act_names,
         rel_pos,
         fwd_hooks=ablation_hooks,
     )
@@ -352,19 +370,23 @@ def evaluate_local_intervention(
         previous_candidates,
         harmless_bundle["relative_positions"],
     )
-    addition_hooks = harmless_prev_hooks + build_source_addition_hook(
-        source_layer,
-        source_act,
-        direction,
-        harmless_bundle["relative_positions"],
-        rel_pos,
-    )
+    addition_hooks = harmless_prev_hooks.copy()
+    for act_name in act_names:
+        addition_hooks.extend(
+            build_source_addition_hook(
+                source_layer,
+                act_name,
+                direction,
+                harmless_bundle["relative_positions"],
+                rel_pos,
+            )
+        )
     steering_score = local_intervention_cosine(
         model,
         harmless_bundle,
         baseline_harmful,
         source_layer,
-        source_act,
+        act_names,
         rel_pos,
         fwd_hooks=addition_hooks,
     )
@@ -413,33 +435,37 @@ def get_local_intervention_vector(
     model,
     token_bundle: dict,
     source_layer: int,
-    source_act: str,
+    source_acts: list[str],
     rel_pos: int,
     fwd_hooks: list,
 ) -> torch.Tensor:
-    """Collect the intervened activations at one hook site and relative token position."""
+    """Collect pooled intervened activations across one layer at a relative token position."""
     _, cache = model.run_with_cache(
         token_bundle["input_ids"],
-        names_filter=lambda hook_name: hook_name == get_act_name(source_act, source_layer),
+        names_filter=lambda hook_name: any(
+            hook_name == get_act_name(act_name, source_layer) for act_name in source_acts
+        ),
         fwd_hooks=fwd_hooks,
         device="cpu",
         reset_hooks_end=True,
     )
-    activations = cache[get_act_name(source_act, source_layer)].float().cpu()
     position_mask = token_bundle["relative_positions"] == rel_pos
     if position_mask.sum().item() < config.VALID_TOKEN_MIN_COUNT:
         raise ValueError(
-            f"Not enough valid tokens at rel_pos={rel_pos} for {source_act} layer {source_layer}"
+            f"Not enough valid tokens at rel_pos={rel_pos} for layer {source_layer}"
         )
-    vectors = activations[position_mask]
-    return vectors.float().cpu()
+    vectors = []
+    for act_name in source_acts:
+        activations = cache[get_act_name(act_name, source_layer)].float().cpu()
+        vectors.append(activations[position_mask].float().cpu())
+    return torch.cat(vectors, dim=0)
 
 def local_intervention_cosine(
     model,
     token_bundle: dict,
     baseline_vector: torch.Tensor,
     source_layer: int,
-    source_act: str,
+    source_acts: list[str],
     rel_pos: int,
     fwd_hooks: list,
 ) -> float:
@@ -448,7 +474,7 @@ def local_intervention_cosine(
         model,
         token_bundle,
         source_layer,
-        source_act,
+        source_acts,
         rel_pos,
         fwd_hooks=fwd_hooks,
     )
