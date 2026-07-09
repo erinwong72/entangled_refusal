@@ -1,7 +1,9 @@
 import argparse
+import json
 import os
 import random
 from pathlib import Path
+import einops
 import numpy as np
 import pandas as pd
 import torch
@@ -67,13 +69,100 @@ def run_residual_audit(model, tokenized_splits, args):
     # residual_discovery.csv is written incrementally inside run_residual_discovery
     return residual_df, residual_history
 
+def load_saved_direction(path: Path) -> torch.Tensor:
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    direction = payload["direction"] if isinstance(payload, dict) else payload
+    return torch.as_tensor(direction).float().flatten()
+
+def orthonormal_direction_basis(residual_df: pd.DataFrame) -> torch.Tensor:
+    directions = []
+    for _, row in residual_df.iterrows():
+        path = config.OUTPUT_ROOT / row["direction_path"]
+        direction = load_saved_direction(path)
+        direction = direction / direction.norm().clamp_min(1e-8)
+        directions.append(direction)
+
+    if not directions:
+        raise ValueError("No residual directions found to export.")
+
+    direction_matrix = torch.stack(directions, dim=1)  # [d_model, n_dirs]
+    basis, _ = torch.linalg.qr(direction_matrix, mode="reduced")
+    return basis
+
+def remove_subspace_from_last_dim(
+    matrix: torch.Tensor,
+    basis: torch.Tensor,
+) -> torch.Tensor:
+    coeff = einops.einsum(matrix.float(), basis.float(), "... d_model, d_model k -> ... k")
+    proj = einops.einsum(coeff, basis.float(), "... k, d_model k -> ... d_model")
+    return (matrix.float() - proj).to(dtype=matrix.dtype, device=matrix.device)
+
+def remove_subspace_from_first_dim(
+    matrix: torch.Tensor,
+    basis: torch.Tensor,
+) -> torch.Tensor:
+    coeff = einops.einsum(basis.float(), matrix.float(), "d_model k, d_model ... -> k ...")
+    proj = einops.einsum(basis.float(), coeff, "d_model k, k ... -> d_model ...")
+    return (matrix.float() - proj).to(dtype=matrix.dtype, device=matrix.device)
+
+def apply_weight_ablation(model, basis: torch.Tensor):
+    if basis.device != model.W_E.device:
+        basis = basis.to(model.W_E.device, dtype=model.W_E.dtype)
+
+    model.W_E.data = remove_subspace_from_last_dim(model.W_E.data, basis)
+
+    for block in model.blocks:
+        if hasattr(block, "linear_attn"):
+            w_out = block.linear_attn.out_proj.weight
+            local_basis = basis.to(w_out.device, dtype=w_out.dtype)
+            w_out.data = remove_subspace_from_first_dim(w_out.data, local_basis)
+        elif hasattr(block, "attn"):
+            w_out = block.attn.o.weight
+            local_basis = basis.to(w_out.device, dtype=w_out.dtype)
+            w_out.data = remove_subspace_from_first_dim(w_out.data, local_basis)
+        else:
+            raise ValueError(f"Block {block} has no linear_attn or attn")
+
+        w_down = block.mlp.down_proj.weight
+        local_basis = basis.to(w_down.device, dtype=w_down.dtype)
+        w_down.data = remove_subspace_from_first_dim(w_down.data, local_basis)
+
+def export_weight_ablated_model(model, tokenizer, residual_df: pd.DataFrame) -> Path:
+    export_dir = config.OUTPUT_ROOT / "weight_ablated_model"
+    export_dir.mkdir(parents=True, exist_ok=True)
+
+    basis = orthonormal_direction_basis(residual_df)
+    apply_weight_ablation(model, basis)
+
+    tokenizer.save_pretrained(export_dir)
+
+    metadata = {
+        "base_model_path": str(config.MODEL_PATH),
+        "num_directions": int(len(residual_df)),
+        "direction_paths": residual_df["direction_path"].tolist(),
+        "basis_shape": list(basis.shape),
+    }
+
+    try:
+        model.save_pretrained(export_dir, safe_serialization=False)
+        metadata["save_format"] = "save_pretrained"
+    except Exception as exc:
+        torch.save(model.state_dict(), export_dir / "model_state_dict.pt")
+        metadata["save_format"] = "state_dict_fallback"
+        metadata["save_error"] = repr(exc)
+
+    (export_dir / "export_metadata.json").write_text(json.dumps(metadata, indent=2))
+    return export_dir
+
 def main():
     args = parse_args()
     set_global_config()
     setup_directories()
     model, tokenizer = load_model_and_tokenizer()
     tokenized_splits = load_and_tokenize_splits(tokenizer)
-    run_residual_audit(model, tokenized_splits, args)
+    residual_df, _ = run_residual_audit(model, tokenized_splits, args)
+    export_dir = export_weight_ablated_model(model, tokenizer, residual_df)
+    print(f"Saved weight-ablated model artifacts to {export_dir}")
 
 if __name__ == "__main__":
    main()
