@@ -169,6 +169,8 @@ def run_residual_discovery(
         if log_level >= 2:
             history_dir = config.OUTPUT_ROOT / "residual_history"
             history_dir.mkdir(parents=True, exist_ok=True)
+            # drop direction columns, will be saved separately later
+            step_table = step_table.drop(columns=["direction"])
             step_table.to_csv(history_dir / f"step_{step}.csv", index=False)
 
         top_row = select_ranked_candidates(

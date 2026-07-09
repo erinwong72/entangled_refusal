@@ -34,12 +34,12 @@ def setup_directories():
 
 def load_model_and_tokenizer():
     model = TransformerBridge.boot_transformers(
-    config.MODEL_ID,
+    config.MODEL_PATH,
     dtype=torch.bfloat16,
     device_map="auto",
     )
     model.enable_compatibility_mode(no_processing=True)
-    tokenizer = AutoTokenizer.from_pretrained(config.MODEL_ID)
+    tokenizer = AutoTokenizer.from_pretrained(config.MODEL_PATH)
     tokenizer.padding_side = "left"
     tokenizer.pad_token = tokenizer.eos_token
     return model, tokenizer

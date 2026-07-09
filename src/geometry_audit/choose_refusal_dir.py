@@ -454,4 +454,4 @@ def local_intervention_cosine(
     )
     intervened_mean = safe_normalize(intervened.mean(dim=0).float())
     baseline_mean = safe_normalize(baseline_vector.mean(dim=0).float())
-    return F.cosine_similarity(intervened_mean, baseline_mean).item()
+    return F.cosine_similarity(intervened_mean.unsqueeze(0), baseline_mean.unsqueeze(0)).abs().item()
