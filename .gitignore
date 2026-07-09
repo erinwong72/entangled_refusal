@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+outputs/
+direction_cache/
+residual_directions/
+dataset/synthesized/*.jsonl
+dataset/synthesized/*.csv
+*.pt
+*.bin
+*.safetensors
+.env
+.DS_Store
+*.jsonl

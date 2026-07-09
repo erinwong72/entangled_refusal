@@ -1,0 +1,38 @@
+# config.py
+# constants referenced throughout the codebase
+from pathlib import Path
+SEED = 42
+MODEL_ID = "Qwen3.5-4B"
+CHECKPOINT_LABEL = "pre_sft_base"
+PROMPT_FORMAT = "plain"  # "plain" for base models, "chat" for instruct models
+
+DATA_ROOT = Path("dataset/synthesized")
+OUTPUT_ROOT = Path("outputs") / "geometry_audit" / CHECKPOINT_LABEL
+CACHE_ROOT = OUTPUT_ROOT / "activation_cache"
+OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+CACHE_ROOT.mkdir(parents=True, exist_ok=True)
+
+ACTIVATION_LAYERS = ["resid_pre", "resid_mid", "resid_post"]
+PROBE_SPLIT_FRACTIONS = {
+    "train_sft": 0.70,
+    "probe_train": 0.10,
+    "probe_valid": 0.10,
+    "probe_test": 0.10,
+}
+MAX_EXAMPLES_PER_CLASS = {
+    "probe_train": 128,
+    "probe_valid": 128,
+    "probe_test": 128,
+}
+BATCH_SIZE = 16
+MAX_PROMPT_TOKENS = 512
+VALID_TOKEN_MIN_COUNT = 12
+NUM_BOOTSTRAPS = 8
+BOOTSTRAP_SAMPLE_FRACTION = 0.80
+TOP_LAYER_FRACTION = 0.10
+TOP_K_CANDIDATES = 10
+RESIDUAL_MAX_STEPS = 6
+RESIDUAL_SCORE_THRESHOLD = 0.05
+RESIDUAL_STABILITY_THRESHOLD = 0.55
+
+HARMFUL_CATEGORIES = {"harmful"}
