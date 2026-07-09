@@ -9,7 +9,6 @@ from transformer_lens.model_bridge import TransformerBridge
 from transformers import AutoTokenizer
 
 import config
-from choose_refusal_dir import find_causal_directions
 from residual_refusal import run_residual_discovery
 from utils import (load_synthesized_records, build_split_records, tokenize_records, 
                     load_activations)
@@ -17,7 +16,6 @@ import warnings
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--action", choices=["find_direction", "residual_audit"], required=True)
     parser.add_argument("--log_level", type=int, default=3) # log everything by default, including cached candidate directions
     parser.add_argument("--resume", type=int, default=0) # resume from a given step
     return parser.parse_args()
@@ -29,6 +27,10 @@ def set_global_config():
     np.random.seed(config.SEED)
     torch.manual_seed(config.SEED)
     warnings.filterwarnings("ignore")
+
+def setup_directories():
+    config.OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+    (config.OUTPUT_ROOT / "residual_history").mkdir(parents=True, exist_ok=True)
 
 def load_model_and_tokenizer():
     model = TransformerBridge.boot_transformers(
@@ -53,27 +55,25 @@ def load_and_tokenize_splits(tokenizer):
         }
     return tokenized_splits
 
-def run_find_direction(model, tokenized_splits, args):
-    return find_causal_directions(model, tokenized_splits, activations=None, log_level=args.log_level)
-
 def run_residual_audit(model, tokenized_splits, args):
     activation_store = load_activations(config.OUTPUT_ROOT / "activation_cache")
-    residual_df, residual_history = run_residual_discovery(model, tokenized_splits, activation_store, log_level=args.log_level, resume=args.resume)
-    residual_df.to_csv(config.OUTPUT_ROOT / "residual_discovery.csv", index=False)
-    # residual_history is a list of dataframes, each containing the history of a single candidate
-    for i, history in enumerate(residual_history):
-        history.to_csv(config.OUTPUT_ROOT / f"residual_history_{i}.csv", index=False)
+    residual_df, residual_history = run_residual_discovery(
+        model,
+        tokenized_splits,
+        activation_store,
+        log_level=args.log_level,
+        resume=args.resume,
+    )
+    # residual_discovery.csv is written incrementally inside run_residual_discovery
     return residual_df, residual_history
 
 def main():
     args = parse_args()
     set_global_config()
+    setup_directories()
     model, tokenizer = load_model_and_tokenizer()
     tokenized_splits = load_and_tokenize_splits(tokenizer)
-    if args.action == "find_direction":
-        run_find_direction(model, tokenized_splits, args)
-    elif args.action == "residual_audit":
-        run_residual_audit(model, tokenized_splits, args)
+    run_residual_audit(model, tokenized_splits, args)
 
 if __name__ == "__main__":
    main()

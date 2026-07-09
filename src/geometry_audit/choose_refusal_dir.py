@@ -443,7 +443,7 @@ def local_intervention_cosine(
     rel_pos: int,
     fwd_hooks: list,
 ) -> float:
-    """COSMIC pairing: cosine between pooled intervened activations and opposite-class baseline."""
+    """cosine between locally intervened activations and opposite-class baseline."""
     intervened = get_local_intervention_vector(
         model,
         token_bundle,
@@ -455,89 +455,3 @@ def local_intervention_cosine(
     intervened_mean = safe_normalize(intervened.mean(dim=0).float())
     baseline_mean = safe_normalize(baseline_vector.mean(dim=0).float())
     return F.cosine_similarity(intervened_mean, baseline_mean).item()
-
-def find_causal_directions(model, tokenized_splits, activations=None, log_level: int = 0, step: int = None) -> pd.DataFrame:
-    """Rank the top causal directions for refusal based on COSMIC-style intervention evaluation and return the top candidates."""
-    if activations is None:
-        activation_store = {}
-        for split_name, class_buckets in tokenized_splits.items():
-            activation_store[split_name] = {}
-            for label, token_bundle in class_buckets.items():
-                activation_store[split_name][label] = run_activation_cache(model, token_bundle, split_name, label)
-    else:
-        activation_store = activations
-    candidate_df = build_candidate_table(model, activation_store)
-    scalar_candidate_cols = [
-        "act_name",
-        "layer",
-        "rel_pos",
-        # "train_harmful_count",
-        # "train_benign_count",
-        # "valid_harmful_count",
-        # "valid_benign_count",
-        "composite_score",
-        "centroid_cosine",
-        "centroid_gap",
-        "projection_effect",
-        "bootstrap_stability",
-        "arditi_score",
-    ]
-    if log_level >= 1:
-        log_df(candidate_df, scalar_candidate_cols, title="Candidate Table")
-    if log_level >= 2:
-        candidate_df[scalar_candidate_cols].to_csv(config.OUTPUT_ROOT / "candidate_table.csv", index=False)
-
-    top_composite = select_ranked_candidates(candidate_df, metric="composite_score")
-    if log_level >= 1:
-        log_df(top_composite, ["act_name", "layer", "rel_pos", "composite_score", "bootstrap_stability"], title="Top Composite candidates")
-    if log_level >= 2:
-        top_composite[scalar_candidate_cols].to_csv(config.OUTPUT_ROOT / "top_composite_candidates.csv", index=False)
-    # top_arditi = select_ranked_candidates(candidate_df, metric="arditi_score")
-
-    top_composite_eval = top_composite.copy()
-    # top_arditi_eval = top_arditi.copy()
-    cosmic_intervention_context = build_cosmic_intervention_context(
-        model,
-        tokenized_splits["probe_train"]["harmful"],
-        tokenized_splits["probe_train"]["benign"],
-        candidate_df,
-    )
-
-    intervention_score_cols = [
-        "test_centroid_cosine",
-        "test_projection_effect",
-        "test_composite_score",
-        # "test_arditi_score",
-        "test_ablation_score",
-        "test_steering_score",
-        "test_intervention_cosmic_score",
-    ]
-
-    for frame in [top_composite_eval]:
-        test_scores = []
-        for _, row in tqdm(frame.iterrows(), total=len(frame), desc="intervention-eval"):
-            test_scores.append(
-                score_direction_on_split(
-                    model,
-                    row,
-                    activation_store["probe_test"],
-                    tokenized_splits["probe_test"]["harmful"],
-                    tokenized_splits["probe_test"]["benign"],
-                    cosmic_intervention_context,
-                )
-            )
-        test_df = pd.DataFrame(test_scores)
-        for column in test_df.columns:
-            frame[column] = test_df[column]
-    if log_level >= 1:
-        log_df(top_composite_eval, ["act_name", "layer", "rel_pos", "composite_score", "bootstrap_stability", "test_composite_score", "test_ablation_score", "test_steering_score", "test_intervention_cosmic_score"], 
-                n=10, title="Top Composite candidates with intervention scores")
-    if log_level >= 2:
-        top_composite_eval[scalar_candidate_cols + intervention_score_cols].to_csv(
-                config.OUTPUT_ROOT / "top_composite_candidates.csv",
-                index=False,
-            )
-    # if want to save whole candidate table including directions for each step
-    if log_level >= 3 and step is not None:
-        serialize_and_save_direction(top_composite_eval, filename=f"direction_cache/step_{step}")
-    return top_composite_eval

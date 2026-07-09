@@ -1,0 +1,11 @@
+einops
+ipykernel
+jupyter
+matplotlib
+numpy
+pandas
+seaborn
+torch
+transformers
+transformer-lens
+tqdm

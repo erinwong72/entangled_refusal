@@ -1,10 +1,11 @@
 import config
 import copy
+from pathlib import Path
 import torch
 import pandas as pd
 import torch.nn.functional as F
 from choose_refusal_dir import select_ranked_candidates, build_candidate_table, score_local_candidate_frame
-from utils import get_act_name, safe_normalize, save_single_direction
+from utils import get_act_name, safe_normalize, save_single_direction, log_df
 
 def residualize_store(store: dict, candidate: dict) -> dict:
     updated = copy.deepcopy(store)
@@ -22,6 +23,7 @@ def residualize_store(store: dict, candidate: dict) -> dict:
                 mask,
             )
     return updated
+
 
 ## residual discovery (offline cache edits — local site only)
 def ablate_direction(
@@ -57,15 +59,37 @@ def row_to_candidate(row: pd.Series) -> dict:
     }
 
 
-def load_previous_candidates(resume: int) -> list[dict]:
-    """previous candidates are stored in residual_discovery.csv, with rows for each step"""
+def residual_discovery_path() -> Path:
+    return config.OUTPUT_ROOT / "residual_discovery.csv"
+
+
+def discovered_to_summary_df(discovered: list[dict]) -> pd.DataFrame:
+    return pd.DataFrame(
+        {key: value for key, value in candidate.items() if key != "direction"}
+        for candidate in discovered
+    )
+
+
+def save_residual_discovery(discovered: list[dict]) -> pd.DataFrame:
+    summary_df = discovered_to_summary_df(discovered)
+    summary_df.to_csv(residual_discovery_path(), index=False)
+    return summary_df
+
+
+def load_discovered_summary(resume: int) -> list[dict]:
     if resume <= 0:
         return []
-    summary_path = config.OUTPUT_ROOT / "residual_discovery.csv"
+    summary_path = residual_discovery_path()
     if not summary_path.exists():
         raise FileNotFoundError(f"Cannot resume without {summary_path}")
+    return pd.read_csv(summary_path).query("step <= @resume").to_dict("records")
 
-    summary_df = pd.read_csv(summary_path)
+
+def load_previous_candidates(resume: int) -> list[dict]:
+    """Previous directions are stored in residual_discovery.csv, one row per step."""
+    if resume <= 0:
+        return []
+    summary_df = pd.read_csv(residual_discovery_path())
     previous_candidates = []
     for _, row in summary_df[summary_df["step"] <= resume].iterrows():
         direction_path = config.OUTPUT_ROOT / row["direction_path"]
@@ -74,48 +98,97 @@ def load_previous_candidates(resume: int) -> list[dict]:
                 "act_name": row["act_name"],
                 "layer": int(row["layer"]),
                 "rel_pos": int(row["rel_pos"]),
-                "direction": torch.load(direction_path),
+                "direction": torch.load(direction_path, map_location="cpu", weights_only=False),
             }
         )
     return previous_candidates
 
-def run_residual_discovery(model, tokenized_splits, store: dict, log_level: int = 0, resume: int = 0) -> tuple[pd.DataFrame, list[pd.DataFrame]]:
-    """updated version to not use global ablation (find_causal_directions) but instead use local ablation (ablate_direction)"""
+# includes ranking top k candidates, then scoring local intervention for each candidate
+def score_step_candidates(
+    model,
+    working_store: dict,
+    tokenized_splits: dict,
+    previous_candidates: list[dict],
+) -> pd.DataFrame:
+    step_candidates = build_candidate_table(model, working_store)
+    top_candidates = select_ranked_candidates(
+        step_candidates,
+        metric="composite_score",
+        top_k=config.TOP_K_CANDIDATES,
+    )
+    return score_local_candidate_frame(
+        model,
+        top_candidates,
+        working_store["probe_test"]["harmful"],
+        working_store["probe_test"]["benign"],
+        tokenized_splits["probe_test"]["harmful"],
+        tokenized_splits["probe_test"]["benign"],
+        previous_candidates=previous_candidates,
+    )
+
+
+def backfill_next_best(discovered: list[dict], step_table: pd.DataFrame) -> None:
+    if not discovered:
+        return
+    next_top = select_ranked_candidates(
+        step_table,
+        metric="local_intervention_score",
+        top_k=1,
+    ).iloc[0]
+    previous = discovered[-1]
+    previous["next_best_local_intervention_score"] = float(next_top["local_intervention_score"])
+    previous["residual_gain_ratio"] = previous["next_best_local_intervention_score"] / max(
+        previous["local_intervention_score"], 1e-8
+    )
+
+
+def run_residual_discovery(
+    model,
+    tokenized_splits,
+    store: dict,
+    log_level: int = 0,
+    resume: int = 0,
+) -> tuple[pd.DataFrame, list[pd.DataFrame]]:
     working_store = copy.deepcopy(store)
-    discovered = []
+    discovered = load_discovered_summary(resume)
     history_tables = []
-    previous_direction = None
     previous_candidates = load_previous_candidates(resume)
-    if previous_candidates:
-        previous_direction = previous_candidates[-1]["direction"]
+    previous_direction = previous_candidates[-1]["direction"] if previous_candidates else None
 
     for step in range(resume + 1, config.RESIDUAL_MAX_STEPS + 1):
         print(f"Running step {step} of {config.RESIDUAL_MAX_STEPS}")
-        step_candidates = build_candidate_table(model, working_store)
-        top_candidates = select_ranked_candidates(step_candidates, metric="composite_score", top_k=config.TOP_K_CANDIDATES)
-        step_table = score_local_candidate_frame(
+        step_table = score_step_candidates(
             model,
-            top_candidates,
-            working_store["probe_test"]["harmful"],
-            working_store["probe_test"]["benign"],
-            tokenized_splits["probe_test"]["harmful"],
-            tokenized_splits["probe_test"]["benign"],
-            previous_candidates=previous_candidates,
+            working_store,
+            tokenized_splits,
+            previous_candidates,
         )
+        backfill_next_best(discovered, step_table)
         history_tables.append(step_table)
-        top_row = select_ranked_candidates(step_table, metric="local_intervention_score", top_k=1).iloc[0]
 
+        if log_level >= 2:
+            history_dir = config.OUTPUT_ROOT / "residual_history"
+            history_dir.mkdir(parents=True, exist_ok=True)
+            step_table.to_csv(history_dir / f"step_{step}.csv", index=False)
+
+        top_row = select_ranked_candidates(
+            step_table,
+            metric="local_intervention_score",
+            top_k=1,
+        ).iloc[0]
         candidate = row_to_candidate(top_row)
         candidate["step"] = step
         candidate["cosine_to_prev"] = 0.0
-        # want cosine similarity to be as small as possible (between next direction and previous direction)
         if previous_direction is not None:
             candidate["cosine_to_prev"] = F.cosine_similarity(
                 candidate["direction"].unsqueeze(0),
                 previous_direction.unsqueeze(0),
             ).abs().item()
-        direction_filename = f"residual_directions/step_{step}"
-        direction_path = save_single_direction(candidate["direction"], direction_filename)
+
+        direction_path = save_single_direction(
+            candidate["direction"],
+            f"residual_directions/step_{step}",
+        )
         candidate["direction_path"] = str(direction_path.relative_to(config.OUTPUT_ROOT))
 
         discovered.append(candidate)
@@ -127,8 +200,28 @@ def run_residual_discovery(model, tokenized_splits, store: dict, log_level: int 
                 "direction": candidate["direction"],
             }
         )
+
+        summary_df = save_residual_discovery(discovered)
+        if log_level >= 1:
+            log_df(
+                summary_df,
+                [
+                    "step",
+                    "act_name",
+                    "layer",
+                    "rel_pos",
+                    "local_intervention_score",
+                    "ablation_score",
+                    "steering_score",
+                    "cosine_to_prev",
+                    "next_best_local_intervention_score",
+                    "residual_gain_ratio",
+                ],
+                title=f"Residual discovery after step {step}",
+            )
+
         if (
-            candidate["test_intervention_cosmic_score"] < config.RESIDUAL_SCORE_THRESHOLD
+            candidate["local_intervention_score"] < config.RESIDUAL_SCORE_THRESHOLD
             or candidate["bootstrap_stability"] < config.RESIDUAL_STABILITY_THRESHOLD
         ):
             break
@@ -136,27 +229,4 @@ def run_residual_discovery(model, tokenized_splits, store: dict, log_level: int 
         previous_direction = candidate["direction"]
         working_store = residualize_store(working_store, candidate)
 
-        if step < config.RESIDUAL_MAX_STEPS:
-            next_candidates = build_candidate_table(model, working_store)
-            next_top_candidates = select_ranked_candidates(next_candidates, metric="composite_score", top_k=config.TOP_K_CANDIDATES)
-            next_table = score_local_candidate_frame(
-                model,
-                next_top_candidates,
-                working_store["probe_test"]["harmful"],
-                working_store["probe_test"]["benign"],
-                tokenized_splits["probe_test"]["harmful"],
-                tokenized_splits["probe_test"]["benign"],
-                previous_candidates=previous_candidates,
-            )
-            next_top = select_ranked_candidates(next_table, metric="local_intervention_score", top_k=1).iloc[0]
-            candidate["next_best_local_intervention_score"] = float(next_top["local_intervention_score"])
-            candidate["residual_gain_ratio"] = candidate["next_best_local_intervention_score"] / max(
-                candidate["local_intervention_score"], 1e-8
-            )
-
-    discovered_df = pd.DataFrame(
-        {key: value for key, value in candidate.items() if key != "direction"}
-        for candidate in discovered
-    )
-    return discovered_df, history_tables
-
+    return discovered_to_summary_df(discovered), history_tables
