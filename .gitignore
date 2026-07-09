@@ -13,3 +13,4 @@ dataset/synthesized/*.csv
 .venv/
 .DS_Store
 *.jsonl
+Qwen*
