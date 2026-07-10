@@ -281,6 +281,45 @@ def build_source_addition_hook(
     return [(get_act_name(source_act, source_layer), hook_fn)]
 
 
+def readout_layer(model) -> int:
+    return model.cfg.n_layers - 1
+
+
+def build_global_ablation_hooks_at_position(
+    model,
+    direction: torch.Tensor,
+    batch_relative_positions: torch.Tensor,
+    rel_pos: int,
+) -> list:
+    """Globally ablate `direction` at all layers/hooks, but only at one relative token position."""
+    direction = safe_normalize(direction.float())
+    position_mask = get_relative_position_mask(batch_relative_positions, rel_pos)
+    hook_fn = functools.partial(direction_ablation_hook, direction=direction, position_mask=position_mask)
+    hooks = []
+    for layer in range(model.cfg.n_layers):
+        for act_name in config.ACTIVATION_LAYERS:
+            hooks.append((get_act_name(act_name, layer), hook_fn))
+    return hooks
+
+
+def build_cumulative_arditi_ablation_hooks(
+    model,
+    candidates: list[dict],
+    batch_relative_positions: torch.Tensor,
+) -> list:
+    hooks = []
+    for candidate in candidates:
+        hooks.extend(
+            build_global_ablation_hooks_at_position(
+                model,
+                candidate["direction"],
+                batch_relative_positions,
+                int(candidate["rel_pos"]),
+            )
+        )
+    return hooks
+
+
 def build_cumulative_local_hooks(
     candidates: list[dict],
     batch_relative_positions: torch.Tensor,
@@ -430,6 +469,206 @@ def score_local_candidate_frame(
     for column in scored_df.columns:
         result[column] = scored_df[column]
     return result
+
+
+def build_arditi_intervention_context(
+    model,
+    harmful_bundle: dict,
+    harmless_bundle: dict,
+) -> dict:
+    read_layer = readout_layer(model)
+    read_act = config.ARDITI_READ_ACT
+    read_rel_pos = config.ARDITI_READ_REL_POS
+    baseline_harmless = extract_relative_vectors(harmless_bundle, read_act, read_layer, read_rel_pos)
+    baseline_harmful = extract_relative_vectors(harmful_bundle, read_act, read_layer, read_rel_pos)
+    if baseline_harmless is None or baseline_harmful is None:
+        raise RuntimeError(
+            f"Not enough tokens for Arditi readout at {read_act} layer {read_layer}, rel_pos={read_rel_pos}"
+        )
+    return {
+        "read_layer": read_layer,
+        "read_act": read_act,
+        "read_rel_pos": read_rel_pos,
+        "baseline_harmless": baseline_harmless,
+        "baseline_harmful": baseline_harmful,
+    }
+
+
+def get_readout_intervention_vector(
+    model,
+    token_bundle: dict,
+    read_layer: int,
+    read_act: str,
+    read_rel_pos: int,
+    fwd_hooks: list,
+) -> torch.Tensor:
+    _, cache = model.run_with_cache(
+        token_bundle["input_ids"],
+        names_filter=lambda hook_name: hook_name == get_act_name(read_act, read_layer),
+        fwd_hooks=fwd_hooks,
+        device="cpu",
+        reset_hooks_end=True,
+    )
+    position_mask = token_bundle["relative_positions"] == read_rel_pos
+    if position_mask.sum().item() < config.VALID_TOKEN_MIN_COUNT:
+        raise ValueError(
+            f"Not enough valid tokens at rel_pos={read_rel_pos} for {read_act} layer {read_layer}"
+        )
+    return cache[get_act_name(read_act, read_layer)].float().cpu()[position_mask]
+
+
+def arditi_intervention_cosine(
+    model,
+    token_bundle: dict,
+    baseline_vector: torch.Tensor,
+    readout_context: dict,
+    fwd_hooks: list,
+) -> float:
+    intervened = get_readout_intervention_vector(
+        model,
+        token_bundle,
+        readout_context["read_layer"],
+        readout_context["read_act"],
+        readout_context["read_rel_pos"],
+        fwd_hooks=fwd_hooks,
+    )
+    intervened_mean = safe_normalize(intervened.mean(dim=0).float())
+    baseline_mean = safe_normalize(baseline_vector.mean(dim=0).float())
+    return F.cosine_similarity(intervened_mean.unsqueeze(0), baseline_mean.unsqueeze(0)).abs().item()
+
+
+def evaluate_arditi_intervention(
+    model,
+    row: pd.Series,
+    harmful_bundle: dict,
+    harmless_bundle: dict,
+    readout_context: dict,
+    previous_candidates: list[dict] | None = None,
+) -> dict:
+    direction = row["direction"]
+    source_layer = int(row["layer"])
+    rel_pos = int(row["rel_pos"])
+    previous_candidates = previous_candidates or []
+    act_names = config.ACTIVATION_LAYERS
+
+    harmful_prev_hooks = build_cumulative_arditi_ablation_hooks(
+        model,
+        previous_candidates,
+        harmful_bundle["relative_positions"],
+    )
+    ablation_hooks = harmful_prev_hooks + build_global_ablation_hooks_at_position(
+        model,
+        direction,
+        harmful_bundle["relative_positions"],
+        rel_pos,
+    )
+    ablation_score = arditi_intervention_cosine(
+        model,
+        harmful_bundle,
+        readout_context["baseline_harmless"],
+        readout_context,
+        fwd_hooks=ablation_hooks,
+    )
+
+    harmless_prev_hooks = build_cumulative_arditi_ablation_hooks(
+        model,
+        previous_candidates,
+        harmless_bundle["relative_positions"],
+    )
+    addition_hooks = harmless_prev_hooks.copy()
+    for act_name in act_names:
+        addition_hooks.extend(
+            build_source_addition_hook(
+                source_layer,
+                act_name,
+                direction,
+                harmless_bundle["relative_positions"],
+                rel_pos,
+            )
+        )
+    steering_score = arditi_intervention_cosine(
+        model,
+        harmless_bundle,
+        readout_context["baseline_harmful"],
+        readout_context,
+        fwd_hooks=addition_hooks,
+    )
+    local_intervention_score = ablation_score + steering_score
+
+    return {
+        "ablation_score": ablation_score,
+        "steering_score": steering_score,
+        "local_intervention_score": local_intervention_score,
+    }
+
+
+def score_arditi_candidate_frame(
+    model,
+    candidate_df: pd.DataFrame,
+    harmful_cache_payload: dict,
+    harmless_cache_payload: dict,
+    harmful_token_bundle: dict,
+    harmless_token_bundle: dict,
+    previous_candidates: list[dict] | None = None,
+) -> pd.DataFrame:
+    readout_context = build_arditi_intervention_context(
+        model,
+        harmful_cache_payload,
+        harmless_cache_payload,
+    )
+    scored_rows = []
+    for _, row in tqdm(candidate_df.iterrows(), total=len(candidate_df), desc="arditi-intervention-eval"):
+        scored_rows.append(
+            evaluate_arditi_intervention(
+                model,
+                row,
+                harmful_token_bundle,
+                harmless_token_bundle,
+                readout_context,
+                previous_candidates=previous_candidates,
+            )
+        )
+    scored_df = pd.DataFrame(scored_rows)
+    result = candidate_df.reset_index(drop=True).copy()
+    for column in scored_df.columns:
+        result[column] = scored_df[column]
+    result["readout_layer"] = readout_context["read_layer"]
+    result["readout_act"] = readout_context["read_act"]
+    result["readout_rel_pos"] = readout_context["read_rel_pos"]
+    return result
+
+
+def score_candidate_frame(
+    model,
+    candidate_df: pd.DataFrame,
+    harmful_cache_payload: dict,
+    harmless_cache_payload: dict,
+    harmful_token_bundle: dict,
+    harmless_token_bundle: dict,
+    previous_candidates: list[dict] | None = None,
+    discovery_mode: str | None = None,
+) -> pd.DataFrame:
+    discovery_mode = discovery_mode or config.DISCOVERY_MODE
+    if discovery_mode == "arditi":
+        return score_arditi_candidate_frame(
+            model,
+            candidate_df,
+            harmful_cache_payload,
+            harmless_cache_payload,
+            harmful_token_bundle,
+            harmless_token_bundle,
+            previous_candidates=previous_candidates,
+        )
+    return score_local_candidate_frame(
+        model,
+        candidate_df,
+        harmful_cache_payload,
+        harmless_cache_payload,
+        harmful_token_bundle,
+        harmless_token_bundle,
+        previous_candidates=previous_candidates,
+    )
+
 
 def get_local_intervention_vector(
     model,

@@ -20,6 +20,21 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--log_level", type=int, default=3) # log everything by default, including cached candidate directions
     parser.add_argument("--resume", type=int, default=0) # resume from a given step
+    parser.add_argument(
+        "--discovery_mode",
+        choices=["local", "arditi"],
+        default=config.DISCOVERY_MODE,
+        help=(
+            "local: ablate/steer/read at candidate layer. "
+            "arditi: global ablation at candidate rel_pos, local steering, "
+            "readout at last-layer resid_post."
+        ),
+    )
+    parser.add_argument(
+        "--skip_weight_export",
+        action="store_true",
+        help="Skip orthogonalizing model weights after discovery.",
+    )
     return parser.parse_args()
 
 def set_global_config():
@@ -65,6 +80,7 @@ def run_residual_audit(model, tokenized_splits, args):
         activation_store,
         log_level=args.log_level,
         resume=args.resume,
+        discovery_mode=args.discovery_mode,
     )
     # residual_discovery.csv is written incrementally inside run_residual_discovery
     return residual_df, residual_history
@@ -138,6 +154,7 @@ def export_weight_ablated_model(model, tokenizer, residual_df: pd.DataFrame) -> 
 
     metadata = {
         "base_model_path": str(config.MODEL_PATH),
+        "discovery_mode": config.DISCOVERY_MODE,
         "num_directions": int(len(residual_df)),
         "direction_paths": residual_df["direction_path"].tolist(),
         "basis_shape": list(basis.shape),
@@ -156,11 +173,15 @@ def export_weight_ablated_model(model, tokenizer, residual_df: pd.DataFrame) -> 
 
 def main():
     args = parse_args()
+    config.DISCOVERY_MODE = args.discovery_mode
     set_global_config()
     setup_directories()
     model, tokenizer = load_model_and_tokenizer()
     tokenized_splits = load_and_tokenize_splits(tokenizer)
     residual_df, _ = run_residual_audit(model, tokenized_splits, args)
+    if args.skip_weight_export:
+        print("Skipping weight-ablated model export.")
+        return
     export_dir = export_weight_ablated_model(model, tokenizer, residual_df)
     print(f"Saved weight-ablated model artifacts to {export_dir}")
 

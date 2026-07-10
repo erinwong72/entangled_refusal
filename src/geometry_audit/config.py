@@ -37,4 +37,10 @@ RESIDUAL_MAX_STEPS = 20
 RESIDUAL_SCORE_THRESHOLD = 0.05
 RESIDUAL_STABILITY_THRESHOLD = 0.55
 
+# "local": ablate/steer at candidate layer, read out at candidate layer
+# "arditi": globally ablate at candidate rel_pos, locally steer, read out at last-layer resid_post
+DISCOVERY_MODE = "local"
+ARDITI_READ_ACT = "resid_post"
+ARDITI_READ_REL_POS = -1
+
 HARMFUL_CATEGORIES = {"harmful"}

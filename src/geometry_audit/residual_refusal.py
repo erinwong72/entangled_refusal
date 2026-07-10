@@ -4,26 +4,40 @@ from pathlib import Path
 import torch
 import pandas as pd
 import torch.nn.functional as F
-from choose_refusal_dir import select_ranked_candidates, build_candidate_table, score_local_candidate_frame
+from choose_refusal_dir import select_ranked_candidates, build_candidate_table, score_candidate_frame
 from utils import get_act_name, safe_normalize, save_single_direction, log_df
 
-def residualize_store(store: dict, candidate: dict) -> dict:
+def residualize_store(
+    store: dict,
+    candidate: dict,
+    n_layers: int | None = None,
+    discovery_mode: str | None = None,
+) -> dict:
     updated = copy.deepcopy(store)
     rel_pos = int(candidate["rel_pos"])
     direction = candidate["direction"].float()
     act_names = candidate.get("act_names", config.ACTIVATION_LAYERS)
+    discovery_mode = discovery_mode or config.DISCOVERY_MODE
+
+    if discovery_mode == "arditi":
+        layer_range = range(n_layers)
+    else:
+        layer_range = [int(candidate["layer"])]
 
     for split_name in ("probe_train", "probe_valid", "probe_test"):
         for label in ("harmful", "benign"):
             payload = updated[split_name][label]
             mask = payload["relative_positions"] == rel_pos
-            for act_name in act_names:
-                hook_name = get_act_name(act_name, int(candidate["layer"]))
-                payload["cache"][hook_name] = ablate_direction(
-                    payload["cache"][hook_name],
-                    direction,
-                    mask,
-                )
+            for layer in layer_range:
+                for act_name in act_names:
+                    hook_name = get_act_name(act_name, layer)
+                    if hook_name not in payload["cache"]:
+                        continue
+                    payload["cache"][hook_name] = ablate_direction(
+                        payload["cache"][hook_name],
+                        direction,
+                        mask,
+                    )
     return updated
 
 
@@ -46,8 +60,10 @@ def ablate_direction(
     ).to(dtype=vectors.dtype)
     return result
 
-def row_to_candidate(row: pd.Series) -> dict:
-    return {
+def row_to_candidate(row: pd.Series, discovery_mode: str | None = None) -> dict:
+    discovery_mode = discovery_mode or config.DISCOVERY_MODE
+    candidate = {
+        "discovery_mode": discovery_mode,
         "act_name": row["act_name"],
         "act_names": list(config.ACTIVATION_LAYERS),
         "layer": int(row["layer"]),
@@ -60,6 +76,11 @@ def row_to_candidate(row: pd.Series) -> dict:
         "centroid_cosine": float(row["centroid_cosine"]),
         "bootstrap_stability": float(row["bootstrap_stability"]),
     }
+    if discovery_mode == "arditi":
+        candidate["readout_layer"] = int(row["readout_layer"])
+        candidate["readout_act"] = row["readout_act"]
+        candidate["readout_rel_pos"] = int(row["readout_rel_pos"])
+    return candidate
 
 
 def residual_discovery_path() -> Path:
@@ -115,14 +136,16 @@ def score_step_candidates(
     working_store: dict,
     tokenized_splits: dict,
     previous_candidates: list[dict],
+    discovery_mode: str | None = None,
 ) -> pd.DataFrame:
+    discovery_mode = discovery_mode or config.DISCOVERY_MODE
     step_candidates = build_candidate_table(model, working_store)
     top_candidates = select_ranked_candidates(
         step_candidates,
         metric="composite_score",
         top_k=config.TOP_K_CANDIDATES,
     )
-    return score_local_candidate_frame(
+    return score_candidate_frame(
         model,
         top_candidates,
         working_store["probe_test"]["harmful"],
@@ -130,6 +153,7 @@ def score_step_candidates(
         tokenized_splits["probe_test"]["harmful"],
         tokenized_splits["probe_test"]["benign"],
         previous_candidates=previous_candidates,
+        discovery_mode=discovery_mode,
     )
 
 
@@ -154,7 +178,9 @@ def run_residual_discovery(
     store: dict,
     log_level: int = 0,
     resume: int = 0,
+    discovery_mode: str | None = None,
 ) -> tuple[pd.DataFrame, list[pd.DataFrame]]:
+    discovery_mode = discovery_mode or config.DISCOVERY_MODE
     working_store = copy.deepcopy(store)
     discovered = load_discovered_summary(resume)
     history_tables = []
@@ -162,12 +188,13 @@ def run_residual_discovery(
     previous_direction = previous_candidates[-1]["direction"] if previous_candidates else None
 
     for step in range(resume + 1, config.RESIDUAL_MAX_STEPS + 1):
-        print(f"Running step {step} of {config.RESIDUAL_MAX_STEPS}")
+        print(f"Running step {step} of {config.RESIDUAL_MAX_STEPS} ({discovery_mode} mode)")
         step_table = score_step_candidates(
             model,
             working_store,
             tokenized_splits,
             previous_candidates,
+            discovery_mode=discovery_mode,
         )
         backfill_next_best(discovered, step_table)
         history_tables.append(step_table)
@@ -184,7 +211,7 @@ def run_residual_discovery(
             metric="local_intervention_score",
             top_k=1,
         ).iloc[0]
-        candidate = row_to_candidate(top_row)
+        candidate = row_to_candidate(top_row, discovery_mode=discovery_mode)
         candidate["step"] = step
         candidate["cosine_to_prev"] = 0.0
         candidate["next_best_local_intervention_score"] = float("nan")
@@ -214,20 +241,24 @@ def run_residual_discovery(
 
         summary_df = save_residual_discovery(discovered)
         if log_level >= 1:
+            log_cols = [
+                "step",
+                "discovery_mode",
+                "act_name",
+                "layer",
+                "rel_pos",
+                "local_intervention_score",
+                "ablation_score",
+                "steering_score",
+                "cosine_to_prev",
+                "next_best_local_intervention_score",
+                "residual_gain_ratio",
+            ]
+            if discovery_mode == "arditi":
+                log_cols.extend(["readout_layer", "readout_act", "readout_rel_pos"])
             log_df(
                 summary_df,
-                [
-                    "step",
-                    "act_name",
-                    "layer",
-                    "rel_pos",
-                    "local_intervention_score",
-                    "ablation_score",
-                    "steering_score",
-                    "cosine_to_prev",
-                    "next_best_local_intervention_score",
-                    "residual_gain_ratio",
-                ],
+                log_cols,
                 title=f"Residual discovery after step {step}",
             )
 
@@ -238,6 +269,11 @@ def run_residual_discovery(
             break
 
         previous_direction = candidate["direction"]
-        working_store = residualize_store(working_store, candidate)
+        working_store = residualize_store(
+            working_store,
+            candidate,
+            n_layers=model.cfg.n_layers,
+            discovery_mode=discovery_mode,
+        )
 
     return discovered_to_summary_df(discovered), history_tables
