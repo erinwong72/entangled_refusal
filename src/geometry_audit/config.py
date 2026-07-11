@@ -3,9 +3,9 @@
 from pathlib import Path
 SEED = 42
 ROOT = Path(__file__).parent.parent.parent # want to get to entangled_refusal/
-MODEL_ID = "Qwen3.5-4B"
+MODEL_ID = "Qwen3.5-4B-Base"
 MODEL_PATH = ROOT / MODEL_ID
-CHECKPOINT_LABEL = "pre_sft_base_global"
+CHECKPOINT_LABEL = "pre_sft_base_no_ft"
 PROMPT_FORMAT = "plain"  # "plain" for base models, "chat" for instruct models
 
 DATA_ROOT = ROOT / "dataset" / "synthesized"
