@@ -5,12 +5,13 @@ SEED = 42
 ROOT = Path(__file__).parent.parent.parent # want to get to entangled_refusal/
 MODEL_ID = "Qwen3.5-4B"
 MODEL_PATH = ROOT / MODEL_ID
-CHECKPOINT_LABEL = "pre_sft_base"
+CHECKPOINT_LABEL = "pre_sft_base_global"
 PROMPT_FORMAT = "plain"  # "plain" for base models, "chat" for instruct models
 
 DATA_ROOT = ROOT / "dataset" / "synthesized"
 OUTPUT_ROOT = ROOT / "outputs" / "geometry_audit" / CHECKPOINT_LABEL
-CACHE_ROOT = OUTPUT_ROOT / "activation_cache"
+# shared cache root for all checkpoints so no duplicating files
+CACHE_ROOT = ROOT / "outputs" / "geometry_audit" / "activation_cache"
 OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
 CACHE_ROOT.mkdir(parents=True, exist_ok=True)
 

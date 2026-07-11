@@ -73,7 +73,7 @@ def load_and_tokenize_splits(tokenizer):
     return tokenized_splits
 
 def run_residual_audit(model, tokenized_splits, args):
-    activation_store = load_activations(config.OUTPUT_ROOT / "activation_cache")
+    activation_store = load_activations(config.CACHE_ROOT)
     residual_df, residual_history = run_residual_discovery(
         model,
         tokenized_splits,
