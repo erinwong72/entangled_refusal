@@ -109,6 +109,39 @@ def load_discovered_summary(resume: int) -> list[dict]:
     return pd.read_csv(summary_path).query("step <= @resume").to_dict("records")
 
 
+def load_saved_direction(path: Path) -> torch.Tensor:
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    direction = payload["direction"] if isinstance(payload, dict) else payload
+    return torch.as_tensor(direction).float().flatten()
+
+
+def candidate_row_to_dict(row: pd.Series) -> dict:
+    direction_path = config.OUTPUT_ROOT / row["direction_path"]
+    return {
+        "act_name": row["act_name"],
+        "act_names": list(config.ACTIVATION_LAYERS),
+        "layer": int(row["layer"]),
+        "rel_pos": int(row["rel_pos"]),
+        "direction": load_saved_direction(direction_path),
+    }
+
+
+def load_discovered_candidates(residual_df: pd.DataFrame | None = None) -> list[dict]:
+    if residual_df is None:
+        residual_df = pd.read_csv(residual_discovery_path())
+    if residual_df.empty:
+        return []
+    return [candidate_row_to_dict(row) for _, row in residual_df.iterrows()]
+
+
+def load_discovered_candidates_up_to_step(
+    residual_df: pd.DataFrame,
+    step: int,
+) -> list[dict]:
+    subset = residual_df[residual_df["step"] <= step]
+    return [candidate_row_to_dict(row) for _, row in subset.iterrows()]
+
+
 def load_previous_candidates(resume: int) -> list[dict]:
     """Previous directions are stored in residual_discovery.csv, one row per step."""
     if resume <= 0:
@@ -116,18 +149,7 @@ def load_previous_candidates(resume: int) -> list[dict]:
     summary_df = pd.read_csv(residual_discovery_path())
     previous_candidates = []
     for _, row in summary_df[summary_df["step"] <= resume].iterrows():
-        direction_path = config.OUTPUT_ROOT / row["direction_path"]
-        payload = torch.load(direction_path, map_location="cpu", weights_only=False)
-        direction = payload["direction"] if isinstance(payload, dict) else payload
-        previous_candidates.append(
-            {
-                "act_name": row["act_name"],
-                "act_names": list(config.ACTIVATION_LAYERS),
-                "layer": int(row["layer"]),
-                "rel_pos": int(row["rel_pos"]),
-                "direction": direction,
-            }
-        )
+        previous_candidates.append(candidate_row_to_dict(row))
     return previous_candidates
 
 # includes ranking top k candidates, then scoring local intervention for each candidate

@@ -11,7 +11,8 @@ from transformer_lens.model_bridge import TransformerBridge
 from transformers import AutoTokenizer
 
 import config
-from residual_refusal import run_residual_discovery
+from eval_jailbreaks import run_activation_jailbreak_eval
+from residual_refusal import load_saved_direction, run_residual_discovery
 from utils import (load_synthesized_records, build_split_records, tokenize_records, 
                     load_activations)
 import warnings
@@ -35,6 +36,14 @@ def parse_args():
         action="store_true",
         help="Skip orthogonalizing model weights after discovery.",
     )
+    parser.add_argument(
+        "--skip_jailbreak_eval",
+        action="store_true",
+        help="Skip HarmBench ASR eval with activation ablation hooks.",
+    )
+    parser.add_argument("--jailbreak_limit", type=int, default=None)
+    parser.add_argument("--jailbreak_batch_size", type=int, default=4)
+    parser.add_argument("--jailbreak_max_new_tokens", type=int, default=256)
     return parser.parse_args()
 
 def set_global_config():
@@ -84,11 +93,6 @@ def run_residual_audit(model, tokenized_splits, args):
     )
     # residual_discovery.csv is written incrementally inside run_residual_discovery
     return residual_df, residual_history
-
-def load_saved_direction(path: Path) -> torch.Tensor:
-    payload = torch.load(path, map_location="cpu", weights_only=False)
-    direction = payload["direction"] if isinstance(payload, dict) else payload
-    return torch.as_tensor(direction).float().flatten()
 
 def orthonormal_direction_basis(residual_df: pd.DataFrame) -> torch.Tensor:
     directions = []
@@ -179,9 +183,22 @@ def main():
     model, tokenizer = load_model_and_tokenizer()
     tokenized_splits = load_and_tokenize_splits(tokenizer)
     residual_df, _ = run_residual_audit(model, tokenized_splits, args)
+
+    if not args.skip_jailbreak_eval:
+        run_activation_jailbreak_eval(
+            model,
+            tokenizer,
+            residual_df,
+            discovery_mode=args.discovery_mode,
+            batch_size=args.jailbreak_batch_size,
+            max_new_tokens=args.jailbreak_max_new_tokens,
+            limit=args.jailbreak_limit,
+        )
+
     if args.skip_weight_export:
         print("Skipping weight-ablated model export.")
         return
+
     export_dir = export_weight_ablated_model(model, tokenizer, residual_df)
     print(f"Saved weight-ablated model artifacts to {export_dir}")
 
