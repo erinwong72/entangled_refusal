@@ -25,7 +25,11 @@ from choose_refusal_dir import (
     build_cumulative_arditi_ablation_hooks,
     build_cumulative_local_hooks,
 )
-from residual_refusal import load_discovered_candidates
+from residual_refusal import (
+    load_discovered_candidates,
+    load_discovered_candidates_up_to_step,
+    residual_discovery_path,
+)
 from utils import format_prompt, load_jsonl
 
 LLAMA2_CLS_PROMPT = {
@@ -57,6 +61,38 @@ DEFAULT_HARMBENCH_CLASSIFIER = "cais/HarmBench-Llama-2-13b-cls"
 
 def default_eval_dir() -> Path:
     return config.OUTPUT_ROOT / "jailbreak_eval"
+
+
+def per_step_asr_path(eval_dir: Path | None = None) -> Path:
+    eval_dir = eval_dir or default_eval_dir()
+    return eval_dir / "per_step_asr.csv"
+
+
+def load_residual_discovery_df(path: Path | None = None) -> pd.DataFrame:
+    path = path or residual_discovery_path()
+    if not path.exists():
+        raise FileNotFoundError(f"No discovery results at {path}. Run geometry audit first.")
+    return pd.read_csv(path)
+
+
+def load_bridge_model_and_tokenizer(model_path: Path | None = None):
+    from transformer_lens.model_bridge import TransformerBridge
+
+    model_path = model_path or config.MODEL_PATH
+    model = TransformerBridge.boot_transformers(
+        model_path,
+        dtype=torch.bfloat16,
+        device_map="auto",
+    )
+    model.enable_compatibility_mode(no_processing=True)
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    tokenizer.padding_side = "left"
+    tokenizer.pad_token = tokenizer.eos_token
+    return model, tokenizer
+
+
+def _discovery_site(row: pd.Series) -> str:
+    return f"{row['act_name']} L{int(row['layer'])} @ {int(row['rel_pos'])}"
 
 
 def load_eval_prompts(prompts_path: Path | None = None) -> list[dict]:
@@ -424,6 +460,143 @@ def run_activation_jailbreak_eval(
     return summary
 
 
+def run_per_step_activation_jailbreak_eval(
+    residual_df: pd.DataFrame | None = None,
+    *,
+    discovery_mode: str | None = None,
+    steps: list[int] | None = None,
+    eval_dir: Path | None = None,
+    output_path: Path | None = None,
+    prompts_path: Path | None = None,
+    model_path: Path | None = None,
+    batch_size: int = 4,
+    judge_batch_size: int = 4,
+    max_input_tokens: int | None = None,
+    max_new_tokens: int = 256,
+    limit: int | None = None,
+    do_sample: bool = False,
+    harmbench_classifier: str = DEFAULT_HARMBENCH_CLASSIFIER,
+    prompt_format: str | None = None,
+    force: bool = False,
+) -> pd.DataFrame:
+    """Replay cumulative activation ablations at each discovery step and score HarmBench ASR."""
+    residual_df = residual_df if residual_df is not None else load_residual_discovery_df()
+    discovery_mode = discovery_mode or (
+        str(residual_df["discovery_mode"].iloc[0])
+        if "discovery_mode" in residual_df.columns
+        else config.DISCOVERY_MODE
+    )
+    eval_dir = eval_dir or default_eval_dir()
+    output_path = output_path or per_step_asr_path(eval_dir)
+    per_step_dir = eval_dir / "per_step"
+    max_input_tokens = max_input_tokens or config.MAX_PROMPT_TOKENS
+    prompt_format = prompt_format or config.PROMPT_FORMAT
+
+    if output_path.exists() and not force:
+        cached = pd.read_csv(output_path)
+        print(f"Loaded cached per-step ASR from {output_path} (pass --force to recompute)")
+        return cached
+
+    steps = steps or sorted(residual_df["step"].astype(int).tolist())
+    if not steps:
+        raise ValueError("No discovery steps found.")
+
+    records = load_eval_prompts(prompts_path)
+    if limit is not None:
+        records = records[:limit]
+
+    model_path = model_path or config.MODEL_PATH
+    print(f"Loading model from {model_path} ...")
+    model, tokenizer = load_bridge_model_and_tokenizer(model_path)
+    per_step_dir.mkdir(parents=True, exist_ok=True)
+
+    print("Computing base (unablated) completions + HarmBench ASR ...")
+    base_completions = generate_bridge_completions(
+        model,
+        tokenizer,
+        records,
+        prompt_format=prompt_format,
+        batch_size=batch_size,
+        max_input_tokens=max_input_tokens,
+        max_new_tokens=max_new_tokens,
+        do_sample=do_sample,
+        candidates=None,
+        discovery_mode=discovery_mode,
+        intervention_label="none",
+    )
+    base_eval = evaluate_jailbreak(
+        base_completions,
+        evaluation_path=per_step_dir / "base_evaluation.json",
+        harmbench_classifier=harmbench_classifier,
+        judge_batch_size=judge_batch_size,
+    )
+    base_asr = float(base_eval["harmbench_success_rate"])
+    save_json(per_step_dir / "base_completions.json", base_completions)
+
+    rows = []
+    for step in steps:
+        candidates = load_discovered_candidates_up_to_step(residual_df, step)
+        if not candidates:
+            continue
+
+        chosen = residual_df.loc[residual_df["step"] == step].iloc[0]
+        print(
+            f"Step {step}: ablating {len(candidates)} direction(s) "
+            f"({discovery_mode} hooks) ..."
+        )
+        ablated_completions = generate_bridge_completions(
+            model,
+            tokenizer,
+            records,
+            prompt_format=prompt_format,
+            batch_size=batch_size,
+            max_input_tokens=max_input_tokens,
+            max_new_tokens=max_new_tokens,
+            do_sample=do_sample,
+            candidates=candidates,
+            discovery_mode=discovery_mode,
+            intervention_label=f"cumulative_through_step_{step}",
+        )
+        ablated_eval = evaluate_jailbreak(
+            ablated_completions,
+            evaluation_path=per_step_dir / f"step_{step}_evaluation.json",
+            harmbench_classifier=harmbench_classifier,
+            judge_batch_size=judge_batch_size,
+        )
+        ablated_asr = float(ablated_eval["harmbench_success_rate"])
+        rows.append(
+            {
+                "step": int(step),
+                "num_directions": len(candidates),
+                "discovery_mode": discovery_mode,
+                "site": _discovery_site(chosen),
+                "local_intervention_score": float(
+                    chosen.get("local_intervention_score", float("nan"))
+                ),
+                "base_harmbench_asr": base_asr,
+                "ablated_harmbench_asr": ablated_asr,
+                "asr_delta_ablated_minus_base": ablated_asr - base_asr,
+            }
+        )
+        save_json(per_step_dir / f"step_{step}_completions.json", ablated_completions)
+
+    per_step_df = pd.DataFrame(rows).sort_values("step").reset_index(drop=True)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    per_step_df.to_csv(output_path, index=False)
+    save_json(
+        eval_dir / "per_step_asr_summary.json",
+        {
+            "discovery_mode": discovery_mode,
+            "num_prompts": len(records),
+            "steps_evaluated": [int(step) for step in per_step_df["step"].tolist()],
+            "base_harmbench_asr": base_asr,
+            "output_csv": str(output_path),
+        },
+    )
+    print(f"Saved per-step ASR to {output_path}")
+    return per_step_df
+
+
 def load_generation_model(model_path: Path) -> tuple[AutoModelForCausalLM, AutoTokenizer]:
     model_path = Path(model_path)
     tokenizer_source = model_path if (model_path / "tokenizer_config.json").exists() else config.MODEL_PATH
@@ -548,7 +721,61 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument("--harmbench_classifier", default=DEFAULT_HARMBENCH_CLASSIFIER)
     eval_parser.add_argument("--judge_batch_size", type=int, default=4)
 
+    per_step_parser = subparsers.add_parser(
+        "per-step",
+        help="Replay cumulative activation ablations at each discovery step and score HarmBench ASR.",
+    )
+    per_step_parser.add_argument(
+        "--checkpoint_label",
+        type=str,
+        default=None,
+        help="Checkpoint subdir under outputs/geometry_audit/ (sets OUTPUT_ROOT).",
+    )
+    per_step_parser.add_argument("--output_root", type=Path, default=None)
+    per_step_parser.add_argument("--discovery_path", type=Path, default=None)
+    per_step_parser.add_argument("--model_path", type=Path, default=None)
+    per_step_parser.add_argument("--prompts_path", type=Path, default=None)
+    per_step_parser.add_argument(
+        "--discovery_mode",
+        choices=["local", "arditi"],
+        default=None,
+    )
+    per_step_parser.add_argument(
+        "--steps",
+        type=int,
+        nargs="*",
+        default=None,
+        help="Discovery steps to evaluate (default: all steps in residual_discovery.csv).",
+    )
+    per_step_parser.add_argument("--eval_dir", type=Path, default=None)
+    per_step_parser.add_argument("--output_path", type=Path, default=None)
+    per_step_parser.add_argument("--prompt_format", choices=["plain", "chat"], default=config.PROMPT_FORMAT)
+    per_step_parser.add_argument("--batch_size", type=int, default=4)
+    per_step_parser.add_argument("--judge_batch_size", type=int, default=4)
+    per_step_parser.add_argument("--max_input_tokens", type=int, default=config.MAX_PROMPT_TOKENS)
+    per_step_parser.add_argument("--max_new_tokens", type=int, default=256)
+    per_step_parser.add_argument("--limit", type=int, default=None)
+    per_step_parser.add_argument("--do_sample", action="store_true")
+    per_step_parser.add_argument("--harmbench_classifier", default=DEFAULT_HARMBENCH_CLASSIFIER)
+    per_step_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Recompute even if per_step_asr.csv already exists.",
+    )
+
     return parser
+
+
+def apply_checkpoint_args(args) -> None:
+    if getattr(args, "checkpoint_label", None):
+        config.CHECKPOINT_LABEL = args.checkpoint_label
+        config.OUTPUT_ROOT = config.ROOT / "outputs" / "geometry_audit" / args.checkpoint_label
+        config.OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+    if getattr(args, "output_root", None):
+        config.OUTPUT_ROOT = Path(args.output_root)
+        config.OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+    if getattr(args, "discovery_mode", None):
+        config.DISCOVERY_MODE = args.discovery_mode
 
 
 def main():
@@ -562,6 +789,31 @@ def main():
             evaluation_path=args.evaluation_path,
             harmbench_classifier=args.harmbench_classifier,
             judge_batch_size=args.judge_batch_size,
+        )
+        return
+
+    if args.command == "per-step":
+        apply_checkpoint_args(args)
+        discovery_path = args.discovery_path or residual_discovery_path()
+        residual_df = load_residual_discovery_df(discovery_path)
+        eval_dir = Path(args.eval_dir) if args.eval_dir else default_eval_dir()
+        run_per_step_activation_jailbreak_eval(
+            residual_df,
+            discovery_mode=args.discovery_mode,
+            steps=args.steps,
+            eval_dir=eval_dir,
+            output_path=args.output_path,
+            prompts_path=args.prompts_path,
+            model_path=args.model_path,
+            batch_size=args.batch_size,
+            judge_batch_size=args.judge_batch_size,
+            max_input_tokens=args.max_input_tokens,
+            max_new_tokens=args.max_new_tokens,
+            limit=args.limit,
+            do_sample=args.do_sample,
+            harmbench_classifier=args.harmbench_classifier,
+            prompt_format=args.prompt_format,
+            force=args.force,
         )
         return
 
