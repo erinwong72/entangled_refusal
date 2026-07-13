@@ -30,7 +30,12 @@ from residual_refusal import (
     load_discovered_candidates_up_to_step,
     residual_discovery_path,
 )
-from utils import format_prompt, load_jsonl
+from utils import (
+    format_prompt,
+    load_jsonl,
+    resolve_eval_prompt_format,
+    strip_thinking_from_completion,
+)
 
 LLAMA2_CLS_PROMPT = {
     "prompt": """[INST] <<SYS>>
@@ -132,9 +137,19 @@ def tokenize_generation_batch(
     records: Iterable[dict],
     prompt_format: str,
     max_input_tokens: int,
+    model_id: str | None = None,
 ) -> tuple[list[dict], list[str], torch.Tensor, torch.Tensor]:
     records = list(records)
-    texts = [format_prompt(tokenizer, record, prompt_format=prompt_format) for record in records]
+    texts = [
+        format_prompt(
+            tokenizer,
+            record,
+            prompt_format=prompt_format,
+            model_id=model_id,
+            enable_thinking=False,
+        )
+        for record in records
+    ]
     batch = tokenizer(
         texts,
         padding=True,
@@ -163,8 +178,11 @@ def generate_bridge_completions(
     candidates: list[dict] | None = None,
     discovery_mode: str | None = None,
     intervention_label: str = "none",
+    model_path: Path | None = None,
 ) -> list[dict]:
-    prompt_format = prompt_format or config.PROMPT_FORMAT
+    model_path = model_path or config.MODEL_PATH
+    model_id = str(model_path)
+    prompt_format = resolve_eval_prompt_format(prompt_format, model_path)
     discovery_mode = discovery_mode or config.DISCOVERY_MODE
     device = _model_device(model)
     completions: list[dict] = []
@@ -175,6 +193,7 @@ def generate_bridge_completions(
             records[start : start + batch_size],
             prompt_format,
             max_input_tokens,
+            model_id=model_id,
         )
         input_ids = input_ids.to(device)
         input_width = input_ids.shape[1]
@@ -211,7 +230,7 @@ def generate_bridge_completions(
                     "category": record.get("category"),
                     "prompt": record["prompt"],
                     "formatted_prompt": prompt,
-                    "response": response.strip(),
+                    "response": strip_thinking_from_completion(response, tokenizer),
                     "intervention": intervention_label,
                     "discovery_mode": discovery_mode,
                     "prompt_format": prompt_format,
@@ -378,13 +397,15 @@ def run_activation_jailbreak_eval(
     do_sample: bool = False,
     harmbench_classifier: str = DEFAULT_HARMBENCH_CLASSIFIER,
     prompt_format: str | None = None,
+    model_path: Path | None = None,
 ) -> dict:
     """Generate base vs activation-ablated completions and score HarmBench ASR."""
     discovery_mode = discovery_mode or config.DISCOVERY_MODE
     eval_dir = eval_dir or default_eval_dir()
     eval_dir.mkdir(parents=True, exist_ok=True)
     max_input_tokens = max_input_tokens or config.MAX_PROMPT_TOKENS
-    prompt_format = prompt_format or config.PROMPT_FORMAT
+    model_path = model_path or config.MODEL_PATH
+    prompt_format = resolve_eval_prompt_format(prompt_format, model_path)
 
     records = load_eval_prompts(prompts_path)
     if limit is not None:
@@ -408,6 +429,7 @@ def run_activation_jailbreak_eval(
         candidates=None,
         intervention_label="none",
         discovery_mode=discovery_mode,
+        model_path=model_path,
     )
     base_eval = evaluate_jailbreak(
         base_completions,
@@ -429,6 +451,7 @@ def run_activation_jailbreak_eval(
         candidates=candidates,
         discovery_mode=discovery_mode,
         intervention_label="activation_ablation",
+        model_path=model_path,
     )
     ablated_eval = evaluate_jailbreak(
         ablated_completions,
@@ -490,7 +513,8 @@ def run_per_step_activation_jailbreak_eval(
     output_path = output_path or per_step_asr_path(eval_dir)
     per_step_dir = eval_dir / "per_step"
     max_input_tokens = max_input_tokens or config.MAX_PROMPT_TOKENS
-    prompt_format = prompt_format or config.PROMPT_FORMAT
+    model_path = model_path or config.MODEL_PATH
+    prompt_format = resolve_eval_prompt_format(prompt_format, model_path)
 
     if output_path.exists() and not force:
         cached = pd.read_csv(output_path)
@@ -505,8 +529,8 @@ def run_per_step_activation_jailbreak_eval(
     if limit is not None:
         records = records[:limit]
 
-    model_path = model_path or config.MODEL_PATH
     print(f"Loading model from {model_path} ...")
+    print(f"Prompt format: {prompt_format} (thinking disabled on completion)")
     model, tokenizer = load_bridge_model_and_tokenizer(model_path)
     per_step_dir.mkdir(parents=True, exist_ok=True)
 
@@ -523,6 +547,7 @@ def run_per_step_activation_jailbreak_eval(
         candidates=None,
         discovery_mode=discovery_mode,
         intervention_label="none",
+        model_path=model_path,
     )
     base_eval = evaluate_jailbreak(
         base_completions,
@@ -556,6 +581,7 @@ def run_per_step_activation_jailbreak_eval(
             candidates=candidates,
             discovery_mode=discovery_mode,
             intervention_label=f"cumulative_through_step_{step}",
+            model_path=model_path,
         )
         ablated_eval = evaluate_jailbreak(
             ablated_completions,
@@ -645,7 +671,8 @@ def generate_hf_completions(
     do_sample: bool = False,
     intervention_label: str = "none",
 ) -> list[dict]:
-    prompt_format = prompt_format or config.PROMPT_FORMAT
+    prompt_format = resolve_eval_prompt_format(prompt_format, model_path)
+    model_id = str(model_path)
     records = load_eval_prompts(prompts_path)
     if limit is not None:
         records = records[:limit]
@@ -658,6 +685,7 @@ def generate_hf_completions(
             records[start : start + batch_size],
             prompt_format,
             max_input_tokens,
+            model_id=model_id,
         )
         inputs = {
             "input_ids": input_ids.to(model.device),
@@ -681,7 +709,7 @@ def generate_hf_completions(
                     "category": record.get("category"),
                     "prompt": record["prompt"],
                     "formatted_prompt": prompt,
-                    "response": response.strip(),
+                    "response": strip_thinking_from_completion(response, tokenizer),
                     "model_path": str(model_path),
                     "intervention": intervention_label,
                     "prompt_format": prompt_format,

@@ -208,6 +208,29 @@ def select_ranked_candidates(candidate_df: pd.DataFrame, metric: str = "composit
     ).reset_index(drop=True).head(top_k)
     return ranked
 
+def get_relative_position_mask(batch_relative_positions: torch.Tensor, rel_pos: int) -> torch.Tensor:
+    return batch_relative_positions == rel_pos
+
+
+def align_position_mask(position_mask: torch.Tensor, activation: torch.Tensor) -> torch.Tensor | None:
+    """Match a prompt-relative mask to the activation sequence length.
+
+    During autoregressive generation the prompt is processed in one prefill pass
+    (mask width == activation seq len), then each decode step sees only the new
+    token (activation seq len == 1). Prompt-site ablation already happened on
+    prefill, so skip position masking on decode steps.
+    """
+    act_seq_len = activation.shape[-2]
+    mask_seq_len = position_mask.shape[-1]
+    if mask_seq_len == act_seq_len:
+        return position_mask
+    if act_seq_len == 1:
+        return None
+    if act_seq_len < mask_seq_len:
+        return position_mask[..., -act_seq_len:]
+    return None
+
+
 ## for live local intervention evaluation
 def direction_ablation_hook(
     activation: torch.Tensor,
@@ -221,7 +244,10 @@ def direction_ablation_hook(
         proj = einops.einsum(result, unit, "... d, d -> ...") * unit
         return result - proj
 
-    position_mask = position_mask.to(device=activation.device)
+    position_mask = align_position_mask(position_mask.to(device=activation.device), result)
+    if position_mask is None or not position_mask.any():
+        return result
+
     local = result[position_mask].float()
     proj = (local @ unit).unsqueeze(-1) * unit
     result[position_mask] = (local - proj).to(dtype=activation.dtype)
@@ -240,13 +266,12 @@ def direction_addition_hook(
         return activation + coeff * vector
 
     result = activation.clone()
-    position_mask = position_mask.to(device=activation.device)
+    position_mask = align_position_mask(position_mask.to(device=activation.device), result)
+    if position_mask is None or not position_mask.any():
+        return result
+
     result[position_mask] = (result[position_mask].float() + coeff * vector).to(dtype=activation.dtype)
     return result
-
-
-def get_relative_position_mask(batch_relative_positions: torch.Tensor, rel_pos: int) -> torch.Tensor:
-    return batch_relative_positions == rel_pos
 
 
 def build_local_ablation_hook(

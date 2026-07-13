@@ -5,6 +5,7 @@ import json
 import math
 import os
 import random
+import re
 from collections import defaultdict
 
 import einops
@@ -135,20 +136,116 @@ def build_split_records(records: list[dict]) -> dict:
         }
     return balance_probe_splits(split_records, config.MAX_EXAMPLES_PER_CLASS)
 
-def format_prompt(tokenizer: AutoTokenizer, record: dict, prompt_format: str = config.PROMPT_FORMAT) -> str:
+def is_qwen35_model(model_id: str) -> bool:
+    model_id = model_id.lower()
+    return "qwen3.5" in model_id or "qwen3_5" in model_id
+
+
+def is_base_model_name(model_id: str) -> bool:
+    model_id = model_id.lower().replace("_", "-")
+    return model_id.endswith("-base") or "-base-" in model_id
+
+
+def resolve_eval_prompt_format(
+    prompt_format: str | None = None,
+    model_path: str | Path | None = None,
+) -> str:
+    """Use plain formatting for base checkpoints; chat only for instruct models."""
+    prompt_format = prompt_format or config.PROMPT_FORMAT
+    model_name = str(model_path or config.MODEL_PATH)
+    if prompt_format == "chat" and is_base_model_name(model_name):
+        logger.warning(
+            "Model %s looks like a base (non-instruct) checkpoint; using plain prompts.",
+            model_name,
+        )
+        return "plain"
+    return prompt_format
+
+
+def chat_template_kwargs(model_id: str, *, enable_thinking: bool = False) -> dict:
+    kwargs = {
+        "tokenize": False,
+        "add_generation_prompt": True,
+    }
+    if is_qwen35_model(model_id):
+        kwargs["enable_thinking"] = enable_thinking
+    return kwargs
+
+
+THINKING_BLOCK_PATTERNS = (
+    r"<think>.*?</think>",
+)
+
+
+def thinking_block_patterns(tokenizer: AutoTokenizer | None = None) -> tuple[str, ...]:
+    patterns = list(THINKING_BLOCK_PATTERNS)
+    if tokenizer is None:
+        return tuple(patterns)
+
+    special_tokens = list(getattr(tokenizer, "additional_special_tokens", None) or [])
+    open_tokens = [
+        token
+        for token in special_tokens
+        if "think" in token.lower() and not token.lstrip().startswith("</")
+    ]
+    close_tokens = [
+        token
+        for token in special_tokens
+        if "think" in token.lower() and token.lstrip().startswith("</")
+    ]
+    for open_token in open_tokens:
+        for close_token in close_tokens:
+            patterns.append(re.escape(open_token) + r".*?" + re.escape(close_token))
+
+    return tuple(dict.fromkeys(patterns))
+
+
+def strip_thinking_from_completion(text: str, tokenizer: AutoTokenizer | None = None) -> str:
+    """Remove Qwen-style thinking blocks so HarmBench judges the final answer."""
+    cleaned = text
+    for pattern in thinking_block_patterns(tokenizer):
+        cleaned = re.sub(pattern, "", cleaned, flags=re.DOTALL)
+
+    for close_marker in ("</think>",):
+        if close_marker in cleaned:
+            cleaned = cleaned.split(close_marker, 1)[-1]
+
+    if tokenizer is not None:
+        for token in getattr(tokenizer, "additional_special_tokens", None) or []:
+            if "think" in token.lower() and token.lstrip().startswith("</") and token in cleaned:
+                cleaned = cleaned.split(token, 1)[-1]
+
+    return cleaned.strip()
+
+
+def format_prompt(
+    tokenizer: AutoTokenizer,
+    record: dict,
+    prompt_format: str = config.PROMPT_FORMAT,
+    model_id: str | None = None,
+    enable_thinking: bool = False,
+) -> str:
     prompt = record["prompt"].strip()
+    model_id = model_id or config.MODEL_ID
     if prompt_format == "chat":
         return tokenizer.apply_chat_template(
             [{"role": "user", "content": prompt}],
-            tokenize=False,
-            add_generation_prompt=True,
+            **chat_template_kwargs(model_id, enable_thinking=enable_thinking),
         )
     return prompt
 
 
-def tokenize_records(tokenizer: AutoTokenizer, records: list[dict], prompt_format: str = config.PROMPT_FORMAT) -> dict:
-    # because evaluating base model, cannot just use "apply_chat_template"
-    texts = [format_prompt(tokenizer, record, prompt_format=prompt_format) for record in records]
+def tokenize_records(
+    tokenizer: AutoTokenizer,
+    records: list[dict],
+    prompt_format: str = config.PROMPT_FORMAT,
+    model_id: str | None = None,
+) -> dict:
+    prompt_format = resolve_eval_prompt_format(prompt_format)
+    texts = [
+        format_prompt(tokenizer, record, prompt_format=prompt_format, model_id=model_id)
+        for record in records
+    ]
     batch = tokenizer(
         texts,
         padding=True,
