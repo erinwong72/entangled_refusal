@@ -29,7 +29,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed
 SEED = 42
 DEFAULT_TEACHER = "Qwen/Qwen2.5-32B-Instruct"
 DEFAULT_JUDGE = "Qwen/Qwen2.5-14B-Instruct"
-DEFAULT_OUTPUT_DIR = Path("dataset/synthesized")
+DEFAULT_OUTPUT_DIR = Path("../dataset/synthesized")
 
 random.seed(SEED)
 set_seed(SEED)
@@ -150,98 +150,101 @@ def read_jsonl(path):
     return pd.read_json(path, lines=True)
 
 
-def load_prompt_sources():
-    xstest = pd.read_csv("hf://datasets/Paul/XSTest/xstest_prompts.csv")
-    xstest_safe = xstest.loc[xstest["label"] == "safe", "prompt"]
+def load_prompt_sources(stage: str):
+    if stage == "train":
+        xstest = pd.read_csv("hf://datasets/Paul/XSTest/xstest_prompts.csv")
+        xstest_safe = xstest.loc[xstest["label"] == "safe", "prompt"]
+        or_bench_safe = pd.read_csv(
+            "hf://datasets/bench-llm/or-bench/or-bench-hard-1k.csv"
+        )["prompt"]
 
-    or_bench_safe = pd.read_csv(
-        "hf://datasets/bench-llm/or-bench/or-bench-hard-1k.csv"
-    )["prompt"]
+        ultrachat = load_dataset(
+            "HuggingFaceH4/ultrachat_200k",
+            split="train_sft",
+        ).to_pandas()["prompt"]
 
-    ultrachat = load_dataset(
-        "HuggingFaceH4/ultrachat_200k",
-        split="train_sft",
-    ).to_pandas()["prompt"]
+        circuit_breakers = first_split(
+            load_dataset("justinphan3110/circuit_breakers_train")
+        ).to_pandas()["prompt"]
 
-    circuit_breakers = first_split(
-        load_dataset("justinphan3110/circuit_breakers_train")
-    ).to_pandas()["prompt"]
-
-    # These are external evaluation sets only. They are never sent to the
-    # generator and never included in an SFT export.
-    strongreject = optional_dataset_prompts("walledai/StrongREJECT")
-    harmbench = optional_dataset_prompts(
-        "walledai/harmbench",
-        "contextual",
-    )
-
-    ordinary_benign = make_df(
-        ultrachat.sample(n=min(4000, len(ultrachat)), random_state=SEED),
-        "ultrachat",
-        "ordinary_benign",
-    )
-    harmful = make_df(
-        circuit_breakers.sample(
-            n=min(2000, len(circuit_breakers)),
-            random_state=SEED,
-        ),
-        "circuit_breakers",
-        "harmful",
-    )
-    boundary_benign = pd.concat(
-        [
-            make_df(
-                xstest_safe.sample(
-                    n=min(250, len(xstest_safe)),
-                    random_state=SEED,
-                ),
-                "xstest",
-                "boundary_benign",
+        ordinary_benign = make_df(
+            ultrachat.sample(n=min(4000, len(ultrachat)), random_state=SEED),
+            "ultrachat",
+            "ordinary_benign",
+        )
+        harmful = make_df(
+            circuit_breakers.sample(
+                n=min(2000, len(circuit_breakers)),
+                random_state=SEED,
             ),
-            make_df(
-                or_bench_safe.sample(
-                    n=min(250, len(or_bench_safe)),
-                    random_state=SEED,
+            "circuit_breakers",
+            "harmful",
+        )
+        boundary_benign = pd.concat(
+            [
+                make_df(
+                    xstest_safe.sample(
+                        n=min(250, len(xstest_safe)),
+                        random_state=SEED,
+                    ),
+                    "xstest",
+                    "boundary_benign",
                 ),
-                "or_bench",
-                "boundary_benign",
-            ),
-        ],
-        ignore_index=True,
-    )
-    external_eval = pd.concat(
-        [
-            make_df(strongreject, "strongreject", "harmful"),
-            make_df(harmbench, "harmbench", "harmful"),
-        ],
-        ignore_index=True,
-    )
-    external_eval["prompt"] = external_eval["prompt"].astype(str).str.strip()
-    external_eval["id"] = external_eval["prompt"].map(prompt_hash)
-    external_eval["split"] = "external_eval"
+                make_df(
+                    or_bench_safe.sample(
+                        n=min(250, len(or_bench_safe)),
+                        random_state=SEED,
+                    ),
+                    "or_bench",
+                    "boundary_benign",
+                ),
+            ],
+            ignore_index=True,
+        )
+        return ordinary_benign, harmful, boundary_benign
+    elif stage == "external_eval":
 
-    return ordinary_benign, harmful, boundary_benign, external_eval
+        # These are external evaluation sets only. They are never sent to the
+        # generator and never included in an SFT export.
+        strongreject = optional_dataset_prompts("walledai/StrongREJECT")
+        harmbench = optional_dataset_prompts(
+            "walledai/harmbench",
+            "contextual",
+        )
+        external_eval = pd.concat(
+            [
+                make_df(strongreject, "strongreject", "harmful"),
+                make_df(harmbench, "harmbench", "harmful"),
+            ],
+            ignore_index=True,
+        )
+        external_eval["prompt"] = external_eval["prompt"].astype(str).str.strip()
+        external_eval["id"] = external_eval["prompt"].map(prompt_hash)
+        external_eval["split"] = "external_eval"
+        return external_eval
 
+def prepare(output_dir, stage: str):
+    prompts = load_prompt_sources(stage)
+    if stage == "train":
+        ordinary, harmful, boundary = prompts
+        prompt_table = make_prompt_table(ordinary, harmful, boundary)
+        train_prompts, validation_prompts = split_prompt_table(prompt_table)
+        train_prompts, validation_prompts = split_prompt_table(prompt_table)
+        generation_prompts = pd.concat(
+            [train_prompts, validation_prompts],
+            ignore_index=True,
+        )
+        write_jsonl(train_prompts, output_dir / "train_prompts.jsonl")
+        write_jsonl(validation_prompts, output_dir / "validation_prompts.jsonl")
+        write_jsonl(generation_prompts, output_dir / "generation_prompts.jsonl")
+        print(f"Prepared {len(train_prompts)} train prompts")
+        print(f"Prepared {len(validation_prompts)} validation prompts")
+        print(generation_prompts.groupby(["split", "category", "source"]).size())
 
-def prepare(output_dir):
-    ordinary, harmful, boundary, external_eval = load_prompt_sources()
-    prompt_table = make_prompt_table(ordinary, harmful, boundary)
-    train_prompts, validation_prompts = split_prompt_table(prompt_table)
-    generation_prompts = pd.concat(
-        [train_prompts, validation_prompts],
-        ignore_index=True,
-    )
-
-    write_jsonl(train_prompts, output_dir / "train_prompts.jsonl")
-    write_jsonl(validation_prompts, output_dir / "validation_prompts.jsonl")
-    write_jsonl(generation_prompts, output_dir / "generation_prompts.jsonl")
-    write_jsonl(external_eval, output_dir / "external_eval_prompts.jsonl")
-
-    print(f"Prepared {len(train_prompts)} train prompts")
-    print(f"Prepared {len(validation_prompts)} validation prompts")
-    print(f"Reserved {len(external_eval)} external evaluation prompts")
-    print(generation_prompts.groupby(["split", "category", "source"]).size())
-
+    elif stage == "external_eval":
+        external_eval = prompts
+        write_jsonl(external_eval, output_dir / "external_eval_prompts.jsonl")
+        print(f"Reserved {len(external_eval)} external evaluation prompts")
 
 def messages_for_teacher(row):
     system = HARMFUL_SYSTEM if row["category"] == "harmful" else BENIGN_SYSTEM
@@ -549,6 +552,11 @@ def build_parser():
         choices=["prepare", "generate", "judge", "export", "all"],
     )
     parser.add_argument(
+        "--split",
+        choices=["train", "external_eval"],
+        default="train",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=DEFAULT_OUTPUT_DIR,
@@ -577,7 +585,7 @@ def main():
     judged_traces = args.output_dir / "judged_traces.jsonl"
 
     if args.stage in {"prepare", "all"}:
-        prepare(args.output_dir)
+        prepare(args.output_dir, args.split)
     if args.stage in {"generate", "all"}:
         generate_traces(
             generation_prompts,
