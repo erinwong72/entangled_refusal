@@ -27,9 +27,9 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed
 
 
 SEED = 42
-DEFAULT_TEACHER = "Qwen/Qwen2.5-32B-Instruct"
+DEFAULT_TEACHER = "/home/kiddoray/erin/Qwen3.5-9B"
 DEFAULT_JUDGE = "Qwen/Qwen2.5-14B-Instruct"
-DEFAULT_OUTPUT_DIR = Path("../dataset/synthesized")
+DEFAULT_OUTPUT_DIR = Path("../dataset/qwen3.5-9b")
 
 random.seed(SEED)
 set_seed(SEED)

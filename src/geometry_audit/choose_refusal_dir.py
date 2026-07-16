@@ -55,6 +55,35 @@ def extract_relative_vectors(cache_payload: dict, act_name: str, layer: int, rel
         return None
     return activations[position_mask].float()
 
+
+def extract_all_token_vectors(cache_payload: dict, act_name: str, layer: int) -> torch.Tensor | None:
+    """All non-padding token activations at one hook site."""
+    activations = get_act_idx(cache_payload, act_name, layer)
+    if "attention_mask" in cache_payload:
+        position_mask = cache_payload["attention_mask"].bool()
+    else:
+        position_mask = cache_payload["relative_positions"] > -1_000
+    if position_mask.sum().item() < config.VALID_TOKEN_MIN_COUNT:
+        return None
+    return activations[position_mask].float()
+
+
+def extract_pooled_all_token_vectors(
+    cache_payload: dict,
+    layer: int,
+    act_names: list[str] | None = None,
+) -> torch.Tensor | None:
+    act_names = act_names or list(config.ACTIVATION_LAYERS)
+    pooled_vectors = []
+    for act_name in act_names:
+        vectors = extract_all_token_vectors(cache_payload, act_name, layer)
+        if vectors is None:
+            return None
+        pooled_vectors.append(vectors)
+    if not pooled_vectors:
+        return None
+    return torch.cat(pooled_vectors, dim=0)
+
 def bootstrap_direction_stability(
     harmful_vectors: torch.Tensor,
     benign_vectors: torch.Tensor,
@@ -291,12 +320,20 @@ def build_source_addition_hook(
     source_layer: int,
     source_act: str,
     direction: torch.Tensor,
-    batch_relative_positions: torch.Tensor,
-    rel_pos: int,
+    batch_relative_positions: torch.Tensor | None,
+    rel_pos: int | None = None,
     coeff: float = 1.0,
 ) -> list:
-    """Local direction addition at one hook site and one relative token position."""
-    position_mask = get_relative_position_mask(batch_relative_positions, rel_pos)
+    """Direction addition at one hook site.
+
+    If `batch_relative_positions` is None, add at all token positions; otherwise only at `rel_pos`.
+    """
+    if batch_relative_positions is None:
+        position_mask = None
+    else:
+        if rel_pos is None:
+            raise ValueError("rel_pos is required when batch_relative_positions is provided")
+        position_mask = get_relative_position_mask(batch_relative_positions, rel_pos)
     hook_fn = functools.partial(
         direction_addition_hook,
         direction=direction.float(),
@@ -306,20 +343,39 @@ def build_source_addition_hook(
     return [(get_act_name(source_act, source_layer), hook_fn)]
 
 
+def build_layer_addition_hooks(
+    source_layer: int,
+    direction: torch.Tensor,
+    act_names: list[str] | None = None,
+    coeff: float = 1.0,
+) -> list:
+    """Add `direction` at one layer across all resid hooks and all token positions."""
+    act_names = act_names or list(config.ACTIVATION_LAYERS)
+    hooks = []
+    for act_name in act_names:
+        hooks.extend(
+            build_source_addition_hook(
+                source_layer,
+                act_name,
+                direction,
+                batch_relative_positions=None,
+                coeff=coeff,
+            )
+        )
+    return hooks
+
+
 def readout_layer(model) -> int:
     return model.cfg.n_layers - 1
 
 
-def build_global_ablation_hooks_at_position(
+def build_global_ablation_hooks(
     model,
     direction: torch.Tensor,
-    batch_relative_positions: torch.Tensor,
-    rel_pos: int,
 ) -> list:
-    """Globally ablate `direction` at all layers/hooks, but only at one relative token position."""
+    """Ablate `direction` at all layers/hooks and all token positions (Arditi-style)."""
     direction = safe_normalize(direction.float())
-    position_mask = get_relative_position_mask(batch_relative_positions, rel_pos)
-    hook_fn = functools.partial(direction_ablation_hook, direction=direction, position_mask=position_mask)
+    hook_fn = functools.partial(direction_ablation_hook, direction=direction, position_mask=None)
     hooks = []
     for layer in range(model.cfg.n_layers):
         for act_name in config.ACTIVATION_LAYERS:
@@ -330,18 +386,17 @@ def build_global_ablation_hooks_at_position(
 def build_cumulative_arditi_ablation_hooks(
     model,
     candidates: list[dict],
-    batch_relative_positions: torch.Tensor,
+    batch_relative_positions: torch.Tensor | None = None,
 ) -> list:
+    """Cumulative Arditi ablation: all layers × all positions for each discovered direction.
+
+    `batch_relative_positions` is unused (kept for call-site compatibility). Direction
+    discovery remains site-specific; only the applied ablation is all-position.
+    """
+    del batch_relative_positions  # discovery site is not used for ablation extent
     hooks = []
     for candidate in candidates:
-        hooks.extend(
-            build_global_ablation_hooks_at_position(
-                model,
-                candidate["direction"],
-                batch_relative_positions,
-                int(candidate["rel_pos"]),
-            )
-        )
+        hooks.extend(build_global_ablation_hooks(model, candidate["direction"]))
     return hooks
 
 
@@ -370,7 +425,12 @@ def build_local_intervention_contexts(
     harmless_bundle: dict,
     candidate_df: pd.DataFrame,
 ) -> dict:
-    """store baseline vectors for each candidate, with the shape [n_tokens, d_model]"""
+    """Per-site metadata for local intervention eval.
+
+    Opposite-class baselines are computed live under previous-direction ablations
+    inside `evaluate_local_intervention` (not from these unablated caches).
+    """
+    del harmful_bundle, harmless_bundle  # kept in signature for call-site compatibility
     context = {}
     for _, row in candidate_df.iterrows():
         source_layer = int(row["layer"])
@@ -380,8 +440,6 @@ def build_local_intervention_contexts(
             "layer": [source_layer],
             "act_names": list(config.ACTIVATION_LAYERS),
             "rel_pos": rel_pos,
-            "baseline_harmless": extract_pooled_relative_vectors(harmless_bundle, source_layer, rel_pos),
-            "baseline_harmful": extract_pooled_relative_vectors(harmful_bundle, source_layer, rel_pos),
         }
     return context
 
@@ -401,14 +459,34 @@ def evaluate_local_intervention(
 
     ctx = local_intervention_context[(source_layer, rel_pos)]
     act_names = ctx["act_names"]
-    baseline_harmless = ctx["baseline_harmless"]
-    baseline_harmful = ctx["baseline_harmful"]
 
-    # perform live local intervention
     harmful_prev_hooks = build_cumulative_local_hooks(
         previous_candidates,
         harmful_bundle["relative_positions"],
     )
+    harmless_prev_hooks = build_cumulative_local_hooks(
+        previous_candidates,
+        harmless_bundle["relative_positions"],
+    )
+
+    # Residualized opposite-class baselines (previous directions ablated; no new intervention).
+    baseline_harmless = get_local_intervention_vector(
+        model,
+        harmless_bundle,
+        source_layer,
+        act_names,
+        rel_pos,
+        fwd_hooks=harmless_prev_hooks,
+    )
+    baseline_harmful = get_local_intervention_vector(
+        model,
+        harmful_bundle,
+        source_layer,
+        act_names,
+        rel_pos,
+        fwd_hooks=harmful_prev_hooks,
+    )
+
     ablation_hooks = harmful_prev_hooks.copy()
     for act_name in act_names:
         ablation_hooks.extend(
@@ -430,10 +508,6 @@ def evaluate_local_intervention(
         fwd_hooks=ablation_hooks,
     )
 
-    harmless_prev_hooks = build_cumulative_local_hooks(
-        previous_candidates,
-        harmless_bundle["relative_positions"],
-    )
     addition_hooks = harmless_prev_hooks.copy()
     for act_name in act_names:
         addition_hooks.extend(
@@ -501,21 +575,19 @@ def build_arditi_intervention_context(
     harmful_bundle: dict,
     harmless_bundle: dict,
 ) -> dict:
+    """Readout site for Arditi ablation scoring.
+
+    Baselines are computed live under previous-direction ablations inside
+    `evaluate_arditi_intervention`.
+    """
+    del harmful_bundle, harmless_bundle
     read_layer = readout_layer(model)
     read_act = config.ARDITI_READ_ACT
     read_rel_pos = config.ARDITI_READ_REL_POS
-    baseline_harmless = extract_relative_vectors(harmless_bundle, read_act, read_layer, read_rel_pos)
-    baseline_harmful = extract_relative_vectors(harmful_bundle, read_act, read_layer, read_rel_pos)
-    if baseline_harmless is None or baseline_harmful is None:
-        raise RuntimeError(
-            f"Not enough tokens for Arditi readout at {read_act} layer {read_layer}, rel_pos={read_rel_pos}"
-        )
     return {
         "read_layer": read_layer,
         "read_act": read_act,
         "read_rel_pos": read_rel_pos,
-        "baseline_harmless": baseline_harmless,
-        "baseline_harmful": baseline_harmful,
     }
 
 
@@ -524,7 +596,7 @@ def get_readout_intervention_vector(
     token_bundle: dict,
     read_layer: int,
     read_act: str,
-    read_rel_pos: int,
+    read_rel_pos: int | None,
     fwd_hooks: list,
 ) -> torch.Tensor:
     _, cache = model.run_with_cache(
@@ -534,12 +606,50 @@ def get_readout_intervention_vector(
         device="cpu",
         reset_hooks_end=True,
     )
-    position_mask = token_bundle["relative_positions"] == read_rel_pos
+    activations = cache[get_act_name(read_act, read_layer)].float().cpu()
+    if read_rel_pos is None:
+        if "attention_mask" in token_bundle:
+            position_mask = token_bundle["attention_mask"].bool().cpu()
+        else:
+            position_mask = (token_bundle["relative_positions"] > -1_000).cpu()
+        label = "all tokens"
+    else:
+        position_mask = (token_bundle["relative_positions"] == read_rel_pos).cpu()
+        label = f"rel_pos={read_rel_pos}"
     if position_mask.sum().item() < config.VALID_TOKEN_MIN_COUNT:
         raise ValueError(
-            f"Not enough valid tokens at rel_pos={read_rel_pos} for {read_act} layer {read_layer}"
+            f"Not enough valid tokens ({label}) for {read_act} layer {read_layer}"
         )
-    return cache[get_act_name(read_act, read_layer)].float().cpu()[position_mask]
+    return activations[position_mask]
+
+
+def get_pooled_layer_intervention_vector(
+    model,
+    token_bundle: dict,
+    read_layer: int,
+    act_names: list[str],
+    fwd_hooks: list,
+) -> torch.Tensor:
+    """Live intervention readout: discovered layer × all tokens × pooled resid hooks."""
+    hook_names = {get_act_name(act_name, read_layer) for act_name in act_names}
+    _, cache = model.run_with_cache(
+        token_bundle["input_ids"],
+        names_filter=lambda hook_name: hook_name in hook_names,
+        fwd_hooks=fwd_hooks,
+        device="cpu",
+        reset_hooks_end=True,
+    )
+    if "attention_mask" in token_bundle:
+        position_mask = token_bundle["attention_mask"].bool().cpu()
+    else:
+        position_mask = (token_bundle["relative_positions"] > -1_000).cpu()
+    if position_mask.sum().item() < config.VALID_TOKEN_MIN_COUNT:
+        raise ValueError(f"Not enough valid tokens for pooled readout at layer {read_layer}")
+
+    pooled = []
+    for act_name in act_names:
+        pooled.append(cache[get_act_name(act_name, read_layer)].float().cpu()[position_mask])
+    return torch.cat(pooled, dim=0)
 
 
 def arditi_intervention_cosine(
@@ -562,6 +672,27 @@ def arditi_intervention_cosine(
     return F.cosine_similarity(intervened_mean.unsqueeze(0), baseline_mean.unsqueeze(0)).abs().item()
 
 
+def arditi_steering_cosine(
+    model,
+    token_bundle: dict,
+    baseline_vector: torch.Tensor,
+    source_layer: int,
+    act_names: list[str],
+    fwd_hooks: list,
+) -> float:
+    """Steering score: all tokens at the discovered layer (pooled resid hooks)."""
+    intervened = get_pooled_layer_intervention_vector(
+        model,
+        token_bundle,
+        source_layer,
+        act_names,
+        fwd_hooks=fwd_hooks,
+    )
+    intervened_mean = safe_normalize(intervened.mean(dim=0).float())
+    baseline_mean = safe_normalize(baseline_vector.mean(dim=0).float())
+    return F.cosine_similarity(intervened_mean.unsqueeze(0), baseline_mean.unsqueeze(0)).abs().item()
+
+
 def evaluate_arditi_intervention(
     model,
     row: pd.Series,
@@ -572,50 +703,49 @@ def evaluate_arditi_intervention(
 ) -> dict:
     direction = row["direction"]
     source_layer = int(row["layer"])
-    rel_pos = int(row["rel_pos"])
     previous_candidates = previous_candidates or []
-    act_names = config.ACTIVATION_LAYERS
+    act_names = list(config.ACTIVATION_LAYERS)
 
-    harmful_prev_hooks = build_cumulative_arditi_ablation_hooks(
+    harmful_prev_hooks = build_cumulative_arditi_ablation_hooks(model, previous_candidates)
+    harmless_prev_hooks = build_cumulative_arditi_ablation_hooks(model, previous_candidates)
+
+    # Ablation: all-layer / all-position; score vs residualized harmless readout.
+    ablation_hooks = harmful_prev_hooks + build_global_ablation_hooks(model, direction)
+    ablation_baseline = get_readout_intervention_vector(
         model,
-        previous_candidates,
-        harmful_bundle["relative_positions"],
-    )
-    ablation_hooks = harmful_prev_hooks + build_global_ablation_hooks_at_position(
-        model,
-        direction,
-        harmful_bundle["relative_positions"],
-        rel_pos,
+        harmless_bundle,
+        readout_context["read_layer"],
+        readout_context["read_act"],
+        readout_context["read_rel_pos"],
+        fwd_hooks=harmless_prev_hooks,
     )
     ablation_score = arditi_intervention_cosine(
         model,
         harmful_bundle,
-        readout_context["baseline_harmless"],
+        ablation_baseline,
         readout_context,
         fwd_hooks=ablation_hooks,
     )
 
-    harmless_prev_hooks = build_cumulative_arditi_ablation_hooks(
-        model,
-        previous_candidates,
-        harmless_bundle["relative_positions"],
+    # Steering: discovered layer × all tokens; score vs residualized harmful at that layer.
+    addition_hooks = harmless_prev_hooks + build_layer_addition_hooks(
+        source_layer,
+        direction,
+        act_names=act_names,
     )
-    addition_hooks = harmless_prev_hooks.copy()
-    for act_name in act_names:
-        addition_hooks.extend(
-            build_source_addition_hook(
-                source_layer,
-                act_name,
-                direction,
-                harmless_bundle["relative_positions"],
-                rel_pos,
-            )
-        )
-    steering_score = arditi_intervention_cosine(
+    steering_baseline = get_pooled_layer_intervention_vector(
+        model,
+        harmful_bundle,
+        source_layer,
+        act_names,
+        fwd_hooks=harmful_prev_hooks,
+    )
+    steering_score = arditi_steering_cosine(
         model,
         harmless_bundle,
-        readout_context["baseline_harmful"],
-        readout_context,
+        steering_baseline,
+        source_layer,
+        act_names,
         fwd_hooks=addition_hooks,
     )
     local_intervention_score = ablation_score + steering_score
@@ -733,7 +863,7 @@ def local_intervention_cosine(
     rel_pos: int,
     fwd_hooks: list,
 ) -> float:
-    """cosine between locally intervened activations and opposite-class baseline."""
+    """Cosine between locally intervened activations and a residualized opposite-class baseline."""
     intervened = get_local_intervention_vector(
         model,
         token_bundle,

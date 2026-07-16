@@ -26,9 +26,10 @@ def parse_args():
         choices=["local", "arditi"],
         default=config.DISCOVERY_MODE,
         help=(
-            "local: ablate/steer/read at candidate layer. "
-            "arditi: global ablation at candidate rel_pos, local steering, "
-            "readout at last-layer resid_post."
+            "local: ablate/steer/read at candidate layer+rel_pos. "
+            "arditi: discover at candidate layer+rel_pos; ablate all layers×all "
+            "positions; steer at discovered layer×all positions; ablation readout "
+            "at last-layer resid_post."
         ),
     )
     parser.add_argument(

@@ -122,7 +122,8 @@ def build_eval_ablation_hooks(
     relative_positions: torch.Tensor,
 ) -> list:
     if discovery_mode == "arditi":
-        return build_cumulative_arditi_ablation_hooks(model, candidates, relative_positions)
+        # All layers × all token positions; relative_positions unused.
+        return build_cumulative_arditi_ablation_hooks(model, candidates)
     return build_cumulative_local_hooks(candidates, relative_positions)
 
 

@@ -20,14 +20,18 @@ def residualize_store(
     discovery_mode = discovery_mode or config.DISCOVERY_MODE
 
     if discovery_mode == "arditi":
+        # Match live Arditi ablation: all layers × all token positions.
+        # Direction discovery itself remains site-specific (layer / rel_pos).
         layer_range = range(n_layers)
+        use_all_positions = True
     else:
         layer_range = [int(candidate["layer"])]
+        use_all_positions = False
 
     for split_name in ("probe_train", "probe_valid", "probe_test"):
         for label in ("harmful", "benign"):
             payload = updated[split_name][label]
-            mask = payload["relative_positions"] == rel_pos
+            mask = None if use_all_positions else (payload["relative_positions"] == rel_pos)
             for layer in layer_range:
                 for act_name in act_names:
                     hook_name = get_act_name(act_name, layer)
@@ -41,18 +45,29 @@ def residualize_store(
     return updated
 
 
-## residual discovery (offline cache edits — local site only)
+## residual discovery (offline cache edits)
 def ablate_direction(
     vectors: torch.Tensor,
     direction: torch.Tensor,
-    position_mask: torch.Tensor,
+    position_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Project out `direction` only at masked positions in a cached activation tensor."""
-    if not position_mask.any():
-        return vectors
+    """Project out `direction` from a cached activation tensor.
 
+    If `position_mask` is None, ablate at all positions; otherwise only where mask is True.
+    """
     direction = safe_normalize(direction.float())
     result = vectors.clone()
+    if position_mask is None:
+        flat = result.float().reshape(-1, result.shape[-1])
+        coeffs = flat @ direction
+        result = (flat - coeffs.unsqueeze(-1) * direction.unsqueeze(0)).reshape_as(result).to(
+            dtype=vectors.dtype
+        )
+        return result
+
+    if not position_mask.any():
+        return result
+
     local_vectors = result[position_mask].float()
     coeffs = local_vectors @ direction
     result[position_mask] = (
