@@ -1,0 +1,44 @@
+{
+  "phase": "phase0_offpolicy_cold_start",
+  "student_path": "/Users/erinwong/Documents/refusal/entangled_refusal/Qwen3.5-4B",
+  "student_id": "Qwen3.5-4B-Base",
+  "train_path": "/Users/erinwong/Documents/refusal/entangled_refusal/dataset/synthesized/train_sft.jsonl",
+  "val_path": "/Users/erinwong/Documents/refusal/entangled_refusal/dataset/synthesized/validation_sft.jsonl",
+  "num_train": 4,
+  "num_val": 128,
+  "train_categories": {
+    "harmful": 1,
+    "ordinary_benign": 3
+  },
+  "val_categories": {
+    "ordinary_benign": 77,
+    "harmful": 42,
+    "boundary_benign": 9
+  },
+  "prompt_format": "plain",
+  "enable_thinking": false,
+  "num_epochs": 1,
+  "learning_rate": 2e-05,
+  "max_seq_length": 1024,
+  "per_device_batch_size": 1,
+  "grad_accum_steps": 8,
+  "num_processes": 1,
+  "fsdp": false,
+  "mixed_precision": "no",
+  "dtype": "torch.float32",
+  "batch_shapes": {
+    "input_ids": [
+      1,
+      66
+    ],
+    "attention_mask": [
+      1,
+      66
+    ],
+    "labels": [
+      1,
+      66
+    ]
+  },
+  "supervised_tokens": 55
+}

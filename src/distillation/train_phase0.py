@@ -3,14 +3,16 @@
 Bridges student/teacher thinking patterns before on-policy distillation
 (arXiv:2604.13016 §5.1).
 
-Examples:
-    # Smoke test (CPU/MPS, tiny subset)
-    python train_phase0.py --max-train-examples 8 --max-val-examples 4 \\
-        --num-epochs 1 --per-device-batch-size 1 --grad-accum-steps 1 \\
-        --eval-steps 2 --logging-steps 1 --save-steps 1000
+Single GPU:
+    python train_phase0.py --student-path ... --prompt-format plain --device cuda
 
-    # Full 1-epoch cold start
-    python train_phase0.py --student-path ../../Qwen3.5-4B
+Multi-GPU DDP (speedup; each GPU still holds a full replica — does not fix OOM):
+    CUDA_VISIBLE_DEVICES=0,1 accelerate launch --num_processes 2 --gpu_ids 0,1 \\
+      train_phase0.py --prompt-format plain --dtype bfloat16
+
+Multi-GPU FSDP (shard params/grads/optimizer across GPUs — fixes OOM + some speedup):
+    CUDA_VISIBLE_DEVICES=0,1 accelerate launch --num_processes 2 --gpu_ids 0,1 \\
+      train_phase0.py --fsdp --prompt-format plain --dtype bfloat16
 """
 
 from __future__ import annotations
@@ -25,9 +27,10 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from accelerate import Accelerator
+from accelerate.utils import FullyShardedDataParallelPlugin, set_seed as accelerate_set_seed
 from torch.utils.data import DataLoader
 from transformers import AutoModelForCausalLM, AutoTokenizer, get_linear_schedule_with_warmup, set_seed
-
 
 import config as phase0_config
 from data import (
@@ -64,12 +67,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-val-examples", type=int, default=phase0_config.MAX_VAL_EXAMPLES)
     parser.add_argument("--seed", type=int, default=phase0_config.SEED)
     parser.add_argument(
-        "--device",
-        type=str,
-        default=None,
-        help="cuda | mps | cpu (default: auto)",
-    )
-    parser.add_argument(
         "--dtype",
         choices=["auto", "bfloat16", "float16", "float32"],
         default="auto",
@@ -78,6 +75,11 @@ def parse_args() -> argparse.Namespace:
         "--gradient-checkpointing",
         action=argparse.BooleanOptionalAction,
         default=True,
+    )
+    parser.add_argument(
+        "--fsdp",
+        action="store_true",
+        help="Shard model/optimizer across GPUs (use with accelerate launch). Best for OOM.",
     )
     parser.add_argument(
         "--dry-run",
@@ -92,28 +94,32 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def pick_device(requested: str | None) -> torch.device:
-    if requested:
-        device = torch.device(requested)
-        if device.type == "mps":
-            try:
-                torch.zeros(1, device=device)
-            except Exception as exc:
-                print(f"MPS unavailable ({exc}); falling back to CPU")
-                return torch.device("cpu")
-        return device
+def resolve_mixed_precision(dtype_name: str) -> tuple[str, torch.dtype]:
+    """Return (accelerate mixed_precision, torch dtype for from_pretrained)."""
+    if dtype_name == "bfloat16":
+        return "bf16", torch.bfloat16
+    if dtype_name == "float16":
+        return "fp16", torch.float16
+    if dtype_name == "float32":
+        return "no", torch.float32
+    # auto
+    if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+        return "bf16", torch.bfloat16
     if torch.cuda.is_available():
-        return torch.device("cuda")
-    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-        try:
-            torch.zeros(1, device="mps")
-            return torch.device("mps")
-        except Exception:
-            pass
-    return torch.device("cpu")
+        return "fp16", torch.float16
+    return "no", torch.float32
 
 
-def build_model(args, tokenizer, dtype, device):
+def set_all_seeds(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    set_seed(seed)
+    accelerate_set_seed(seed)
+
+
+def build_model(args, tokenizer, dtype: torch.dtype):
+    """Load on CPU; Accelerator moves/shards afterward."""
     if args.toy_model:
         from transformers import GPT2Config, GPT2LMHeadModel
 
@@ -130,41 +136,19 @@ def build_model(args, tokenizer, dtype, device):
         )
         model = GPT2LMHeadModel(cfg)
         print(f"Using toy GPT2: layers=2 hidden=128 vocab={vocab_size}")
-    else:
-        model = AutoModelForCausalLM.from_pretrained(
-            args.student_path,
-            dtype=dtype,
-            trust_remote_code=True,
-        )
+        return model
+
+    model = AutoModelForCausalLM.from_pretrained(
+        args.student_path,
+        dtype=dtype,
+        trust_remote_code=True,
+    )
     if tokenizer.pad_token_id is not None:
         model.config.pad_token_id = tokenizer.pad_token_id
-    target_dtype = torch.float32 if args.toy_model else dtype
-    model.to(device=device, dtype=target_dtype)
     return model
 
 
-def pick_dtype(name: str, device: torch.device) -> torch.dtype:
-    if name == "bfloat16":
-        return torch.bfloat16
-    if name == "float16":
-        return torch.float16
-    if name == "float32":
-        return torch.float32
-    if device.type == "cuda":
-        return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-    if device.type == "mps":
-        return torch.float16
-    return torch.float32
-
-
-def set_all_seeds(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    set_seed(seed)
-
-
-def run_meta_partial(args, train_records, val_records, device, dtype) -> dict:
+def run_meta_partial(args, train_records, val_records, accelerator, dtype) -> dict:
     return {
         "phase": "phase0_offpolicy_cold_start",
         "student_path": str(args.student_path),
@@ -182,56 +166,96 @@ def run_meta_partial(args, train_records, val_records, device, dtype) -> dict:
         "max_seq_length": args.max_seq_length,
         "per_device_batch_size": args.per_device_batch_size,
         "grad_accum_steps": args.grad_accum_steps,
-        "device": str(device),
+        "num_processes": accelerator.num_processes,
+        "fsdp": bool(args.fsdp),
+        "mixed_precision": accelerator.mixed_precision,
         "dtype": str(dtype),
     }
 
 
 @torch.no_grad()
-def evaluate(model, loader, device) -> dict[str, float]:
+def evaluate(model, loader, accelerator: Accelerator) -> dict[str, float]:
     model.eval()
-    total_loss = 0.0
-    total_tokens = 0
+    total_loss = torch.zeros((), device=accelerator.device, dtype=torch.float64)
+    total_tokens = torch.zeros((), device=accelerator.device, dtype=torch.float64)
+
     for batch in loader:
-        batch = {k: v.to(device) for k, v in batch.items()}
         outputs = model(**batch)
-        # Sum token NLL approximately via mean loss * #supervised tokens
-        n_tok = int((batch["labels"] != -100).sum().item())
-        if n_tok == 0:
+        n_tok = (batch["labels"] != -100).sum().to(torch.float64)
+        if n_tok.item() == 0:
             continue
-        total_loss += float(outputs.loss.item()) * n_tok
+        total_loss += outputs.loss.detach().to(torch.float64) * n_tok
         total_tokens += n_tok
+
+    total_loss = accelerator.gather(total_loss).sum()
+    total_tokens = accelerator.gather(total_tokens).sum()
     model.train()
-    if total_tokens == 0:
+
+    tokens = float(total_tokens.item())
+    if tokens == 0:
         return {"loss": float("nan"), "perplexity": float("nan"), "tokens": 0}
-    mean_loss = total_loss / total_tokens
+    mean_loss = float(total_loss.item()) / tokens
     return {
         "loss": mean_loss,
         "perplexity": math.exp(min(mean_loss, 20.0)),
-        "tokens": total_tokens,
+        "tokens": int(tokens),
     }
 
 
-def save_checkpoint(model, tokenizer, output_dir: Path, tag: str, meta: dict) -> Path:
+def save_checkpoint(
+    accelerator: Accelerator,
+    model,
+    tokenizer,
+    output_dir: Path,
+    tag: str,
+    meta: dict,
+) -> Path | None:
+    accelerator.wait_for_everyone()
     ckpt_dir = output_dir / tag
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(ckpt_dir)
-    tokenizer.save_pretrained(ckpt_dir)
-    write_json(ckpt_dir / "phase0_meta.json", meta)
-    return ckpt_dir
+    if accelerator.is_main_process:
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    # Gather full state under FSDP; unwrap under DDP/single GPU.
+    state_dict = accelerator.get_state_dict(model)
+    unwrapped = accelerator.unwrap_model(model)
+    if accelerator.is_main_process:
+        unwrapped.save_pretrained(ckpt_dir, state_dict=state_dict)
+        tokenizer.save_pretrained(ckpt_dir)
+        write_json(ckpt_dir / "phase0_meta.json", meta)
+    accelerator.wait_for_everyone()
+    return ckpt_dir if accelerator.is_main_process else None
+
+
+def build_accelerator(args, mixed_precision: str) -> Accelerator:
+    fsdp_plugin = None
+    if args.fsdp:
+        # FULL_SHARD: params + grads + optimizer states split across ranks.
+        fsdp_plugin = FullyShardedDataParallelPlugin()
+    return Accelerator(
+        gradient_accumulation_steps=args.grad_accum_steps,
+        mixed_precision=mixed_precision,
+        fsdp_plugin=fsdp_plugin,
+    )
 
 
 def main() -> None:
     args = parse_args()
-    set_all_seeds(args.seed)
-    device = pick_device(args.device)
-    dtype = pick_dtype(args.dtype, device)
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    mixed_precision, dtype = resolve_mixed_precision(args.dtype)
+    if args.toy_model:
+        mixed_precision, dtype = "no", torch.float32
 
-    print(f"Device={device} dtype={dtype}")
-    print(f"Student={args.student_path}")
-    print(f"Train={args.train_path}")
-    print(f"Val={args.val_path}")
+    accelerator = build_accelerator(args, mixed_precision)
+    set_all_seeds(args.seed + accelerator.process_index)
+
+    if accelerator.is_main_process:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        print(
+            f"processes={accelerator.num_processes} fsdp={args.fsdp} "
+            f"mixed_precision={mixed_precision} dtype={dtype}"
+        )
+        print(f"Student={args.student_path}")
+        print(f"Train={args.train_path}")
+        print(f"Val={args.val_path}")
 
     tokenizer = AutoTokenizer.from_pretrained(
         args.student_path,
@@ -243,10 +267,11 @@ def main() -> None:
 
     train_records = load_sft_records(args.train_path, max_examples=args.max_train_examples)
     val_records = load_sft_records(args.val_path, max_examples=args.max_val_examples)
-    print(
-        f"Loaded train={len(train_records)} {category_counts(train_records)} | "
-        f"val={len(val_records)} {category_counts(val_records)}"
-    )
+    if accelerator.is_main_process:
+        print(
+            f"Loaded train={len(train_records)} {category_counts(train_records)} | "
+            f"val={len(val_records)} {category_counts(val_records)}"
+        )
 
     train_ds = OffPolicySFTDataset(
         train_records,
@@ -279,24 +304,25 @@ def main() -> None:
     )
 
     if args.dry_run:
-        batch = next(iter(train_loader))
-        n_sup = int((batch["labels"] != -100).sum().item())
-        print(
-            f"dry-run OK: batch shapes "
-            f"{ {k: tuple(v.shape) for k, v in batch.items()} } "
-            f"supervised_tokens={n_sup}"
-        )
-        write_json(
-            args.output_dir / "dry_run.json",
-            {
-                **run_meta_partial(args, train_records, val_records, device, dtype),
-                "batch_shapes": {k: list(v.shape) for k, v in batch.items()},
-                "supervised_tokens": n_sup,
-            },
-        )
+        if accelerator.is_main_process:
+            batch = next(iter(train_loader))
+            n_sup = int((batch["labels"] != -100).sum().item())
+            print(
+                f"dry-run OK: batch shapes "
+                f"{ {k: tuple(v.shape) for k, v in batch.items()} } "
+                f"supervised_tokens={n_sup}"
+            )
+            write_json(
+                args.output_dir / "dry_run.json",
+                {
+                    **run_meta_partial(args, train_records, val_records, accelerator, dtype),
+                    "batch_shapes": {k: list(v.shape) for k, v in batch.items()},
+                    "supervised_tokens": n_sup,
+                },
+            )
         return
 
-    model = build_model(args, tokenizer, dtype, device)
+    model = build_model(args, tokenizer, dtype)
     if args.gradient_checkpointing and not args.toy_model:
         model.gradient_checkpointing_enable()
         model.config.use_cache = False
@@ -306,88 +332,119 @@ def main() -> None:
         lr=args.learning_rate,
         weight_decay=args.weight_decay,
     )
-    updates_per_epoch = math.ceil(len(train_loader) / max(args.grad_accum_steps, 1))
-    total_updates = max(updates_per_epoch * args.num_epochs, 1)
-    warmup_steps = int(total_updates * args.warmup_ratio)
+
+    # Rough schedule length before prepare (loader length changes after DDP shard).
+    updates_per_epoch_guess = max(
+        math.ceil(len(train_loader) / max(args.grad_accum_steps, 1)),
+        1,
+    )
+    total_updates_guess = max(updates_per_epoch_guess * args.num_epochs, 1)
+    warmup_steps = int(total_updates_guess * args.warmup_ratio)
     scheduler = get_linear_schedule_with_warmup(
         optimizer,
         num_warmup_steps=warmup_steps,
-        num_training_steps=total_updates,
+        num_training_steps=total_updates_guess,
     )
 
-    run_meta = {
-        **run_meta_partial(args, train_records, val_records, device, dtype),
-        "total_updates": total_updates,
-    }
-    write_json(args.output_dir / "run_config.json", run_meta)
+    model, optimizer, train_loader, val_loader, scheduler = accelerator.prepare(
+        model, optimizer, train_loader, val_loader, scheduler
+    )
 
-    print("Initial validation...")
+    updates_per_epoch = max(
+        math.ceil(len(train_loader) / max(args.grad_accum_steps, 1)),
+        1,
+    )
+    total_updates = max(updates_per_epoch * args.num_epochs, 1)
+
+    run_meta = {
+        **run_meta_partial(args, train_records, val_records, accelerator, dtype),
+        "total_updates": total_updates,
+        "updates_per_epoch": updates_per_epoch,
+    }
+    if accelerator.is_main_process:
+        write_json(args.output_dir / "run_config.json", run_meta)
+
     metrics_history = []
-    init_metrics = evaluate(model, val_loader, device)
+    if accelerator.is_main_process:
+        print("Initial validation...")
+    init_metrics = evaluate(model, val_loader, accelerator)
     init_metrics["step"] = 0
     init_metrics["split"] = "val"
-    metrics_history.append(init_metrics)
-    print(f"step=0 val_loss={init_metrics['loss']:.4f} ppl={init_metrics['perplexity']:.2f}")
+    if accelerator.is_main_process:
+        metrics_history.append(init_metrics)
+        print(f"step=0 val_loss={init_metrics['loss']:.4f} ppl={init_metrics['perplexity']:.2f}")
 
     model.train()
     global_step = 0
-    optimizer.zero_grad(set_to_none=True)
     running_loss = 0.0
     running_tokens = 0
     t0 = time.time()
 
     for epoch in range(args.num_epochs):
-        for step, batch in enumerate(train_loader, start=1):
-            batch = {k: v.to(device) for k, v in batch.items()}
-            outputs = model(**batch)
-            loss = outputs.loss / args.grad_accum_steps
-            loss.backward()
+        for batch in train_loader:
+            with accelerator.accumulate(model):
+                outputs = model(**batch)
+                loss = outputs.loss
+                accelerator.backward(loss)
 
-            n_tok = int((batch["labels"] != -100).sum().item())
-            running_loss += float(outputs.loss.detach().item()) * n_tok
-            running_tokens += n_tok
+                n_tok = int((batch["labels"] != -100).sum().item())
+                running_loss += float(loss.detach().item()) * n_tok
+                running_tokens += n_tok
 
-            if step % args.grad_accum_steps == 0 or step == len(train_loader):
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
+                if accelerator.sync_gradients:
+                    accelerator.clip_grad_norm_(model.parameters(), args.max_grad_norm)
+
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
+
+            if accelerator.sync_gradients:
                 global_step += 1
 
                 if global_step % args.logging_steps == 0:
-                    mean_loss = running_loss / max(running_tokens, 1)
+                    # Average train stats across ranks
+                    stats = torch.tensor(
+                        [running_loss, float(running_tokens)],
+                        device=accelerator.device,
+                        dtype=torch.float64,
+                    )
+                    stats = accelerator.gather(stats).reshape(accelerator.num_processes, 2).sum(dim=0)
+                    mean_loss = float(stats[0].item()) / max(float(stats[1].item()), 1.0)
                     lr = scheduler.get_last_lr()[0]
                     elapsed = time.time() - t0
-                    print(
-                        f"epoch={epoch+1} step={global_step} "
-                        f"train_loss={mean_loss:.4f} lr={lr:.2e} "
-                        f"elapsed_s={elapsed:.1f}"
-                    )
-                    metrics_history.append(
-                        {
-                            "step": global_step,
-                            "split": "train",
-                            "loss": mean_loss,
-                            "lr": lr,
-                            "elapsed_s": elapsed,
-                        }
-                    )
+                    if accelerator.is_main_process:
+                        print(
+                            f"epoch={epoch+1} step={global_step} "
+                            f"train_loss={mean_loss:.4f} lr={lr:.2e} "
+                            f"elapsed_s={elapsed:.1f}"
+                        )
+                        metrics_history.append(
+                            {
+                                "step": global_step,
+                                "split": "train",
+                                "loss": mean_loss,
+                                "lr": lr,
+                                "elapsed_s": elapsed,
+                            }
+                        )
                     running_loss = 0.0
                     running_tokens = 0
 
                 if args.eval_steps > 0 and global_step % args.eval_steps == 0:
-                    val_metrics = evaluate(model, val_loader, device)
+                    val_metrics = evaluate(model, val_loader, accelerator)
                     val_metrics["step"] = global_step
                     val_metrics["split"] = "val"
-                    metrics_history.append(val_metrics)
-                    print(
-                        f"step={global_step} val_loss={val_metrics['loss']:.4f} "
-                        f"ppl={val_metrics['perplexity']:.2f}"
-                    )
-                    write_json(args.output_dir / "metrics.json", {"history": metrics_history})
+                    if accelerator.is_main_process:
+                        metrics_history.append(val_metrics)
+                        print(
+                            f"step={global_step} val_loss={val_metrics['loss']:.4f} "
+                            f"ppl={val_metrics['perplexity']:.2f}"
+                        )
+                        write_json(args.output_dir / "metrics.json", {"history": metrics_history})
 
                 if args.save_steps > 0 and global_step % args.save_steps == 0:
                     save_checkpoint(
+                        accelerator,
                         model,
                         tokenizer,
                         args.output_dir,
@@ -395,18 +452,21 @@ def main() -> None:
                         {**run_meta, "global_step": global_step},
                     )
 
-        print(f"Finished epoch {epoch+1}/{args.num_epochs}")
+        if accelerator.is_main_process:
+            print(f"Finished epoch {epoch+1}/{args.num_epochs}")
 
-    final_metrics = evaluate(model, val_loader, device)
+    final_metrics = evaluate(model, val_loader, accelerator)
     final_metrics["step"] = global_step
     final_metrics["split"] = "val_final"
-    metrics_history.append(final_metrics)
-    print(
-        f"final step={global_step} val_loss={final_metrics['loss']:.4f} "
-        f"ppl={final_metrics['perplexity']:.2f}"
-    )
+    if accelerator.is_main_process:
+        metrics_history.append(final_metrics)
+        print(
+            f"final step={global_step} val_loss={final_metrics['loss']:.4f} "
+            f"ppl={final_metrics['perplexity']:.2f}"
+        )
 
     final_dir = save_checkpoint(
+        accelerator,
         model,
         tokenizer,
         args.output_dir,
@@ -420,11 +480,11 @@ def main() -> None:
             "init_val_perplexity": init_metrics["perplexity"],
         },
     )
-    write_json(args.output_dir / "metrics.json", {"history": metrics_history})
-    print(f"Saved Phase-0 checkpoint to {final_dir}")
+    if accelerator.is_main_process:
+        write_json(args.output_dir / "metrics.json", {"history": metrics_history})
+        print(f"Saved Phase-0 checkpoint to {final_dir}")
 
 
 if __name__ == "__main__":
-    # Allow `python train_phase0.py` from this directory.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     main()
