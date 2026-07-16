@@ -1,0 +1,36 @@
+"""Defaults for Phase-0 off-policy cold start (teacher-completion SFT)."""
+
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+# Local post-trained student; override with --student-path for base/other checkpoints.
+STUDENT_PATH = ROOT / "Qwen3.5-4B"
+STUDENT_ID = "Qwen3.5-4B"
+
+DATA_ROOT = ROOT / "dataset" / "synthesized"
+TRAIN_PATH = DATA_ROOT / "train_sft.jsonl"
+VAL_PATH = DATA_ROOT / "validation_sft.jsonl"
+
+OUTPUT_ROOT = ROOT / "outputs" / "distillation" / "phase0_cold_start"
+
+SEED = 42
+NUM_EPOCHS = 1
+LEARNING_RATE = 2e-5
+WEIGHT_DECAY = 0.0
+WARMUP_RATIO = 0.03
+MAX_SEQ_LENGTH = 1024
+PER_DEVICE_BATCH_SIZE = 1
+GRAD_ACCUM_STEPS = 8
+MAX_GRAD_NORM = 1.0
+LOGGING_STEPS = 10
+EVAL_STEPS = 200
+SAVE_STEPS = 500
+# 0 = use full split; useful for smoke tests
+MAX_TRAIN_EXAMPLES = 0
+MAX_VAL_EXAMPLES = 128
+
+# Chat formatting: empty thinking block for Qwen3.5 so cold-start matches
+# non-thinking / early refusal style used elsewhere in this repo.
+ENABLE_THINKING = False
+PROMPT_FORMAT = "chat"  # "chat" | "plain"
