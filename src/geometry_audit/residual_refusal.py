@@ -216,6 +216,7 @@ def run_residual_discovery(
     log_level: int = 0,
     resume: int = 0,
     discovery_mode: str | None = None,
+    asr_callback=None,
 ) -> tuple[pd.DataFrame, list[pd.DataFrame]]:
     discovery_mode = discovery_mode or config.DISCOVERY_MODE
     working_store = copy.deepcopy(store)
@@ -298,6 +299,9 @@ def run_residual_discovery(
                 log_cols,
                 title=f"Residual discovery after step {step}",
             )
+
+        if asr_callback is not None:
+            asr_callback(step, summary_df)
 
         if (
             candidate["local_intervention_score"] < config.RESIDUAL_SCORE_THRESHOLD

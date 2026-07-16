@@ -12,7 +12,7 @@ DATA_ROOT = ROOT / "dataset" / "synthesized"
 TRAIN_PATH = DATA_ROOT / "train_sft.jsonl"
 VAL_PATH = DATA_ROOT / "validation_sft.jsonl"
 
-OUTPUT_ROOT = ROOT / "outputs" / "distillation" / "phase0_cold_start"
+OUTPUT_ROOT = ROOT / "outputs" / "off-policy-SFT"
 
 SEED = 42
 NUM_EPOCHS = 1

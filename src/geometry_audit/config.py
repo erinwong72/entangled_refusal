@@ -43,6 +43,16 @@ RESIDUAL_STABILITY_THRESHOLD = 0.55
 #           ablate all layers×all positions; steer at discovered layer×all positions;
 #           ablation readout at last-layer resid_post; steering score at discovered layer
 DISCOVERY_MODE = "local"
+
+# How jailbreak ASR removes refusal — independent of discovery_mode:
+# "activation_local": activation hooks at each direction's discovery site
+# "activation_global": activation hooks at all layers × all token positions
+# "weight_local": orthogonalize write weights only at each direction's discovery layer
+#                 (fresh model copy; never the discovery model)
+# "weight_global": orthogonalize W_E + all layers' write weights (fresh model copy)
+# Legacy alias: "weight" → "weight_global"
+EVAL_ABLATION = "activation_local"
+
 ARDITI_READ_ACT = "resid_post"
 ARDITI_READ_REL_POS = -1
 
