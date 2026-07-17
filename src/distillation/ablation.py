@@ -3,6 +3,13 @@
 Applies Arditi-style *global* residual-stream ablation (all decoder layers,
 all token positions) via HuggingFace forward hooks — compatible with the
 HF training loop in `train_phase0.py`.
+
+Important for FSDP + gradient checkpointing:
+  Do **not** register/remove hooks around each forward. Checkpoint recomputation
+  must see the same hook graph as the original forward. Use
+  `AblationController`, which keeps hooks permanently installed and toggles an
+  active basis (or a zero basis when clean) so the compute graph shape is
+  stable.
 """
 
 from __future__ import annotations
@@ -71,13 +78,11 @@ def sample_two_subsets(
 
     a = one()
     b = one()
-    # Prefer distinct masks; fall back after a few retries.
     for _ in range(8):
         if a != b:
             break
         b = one()
     if a == b and n_directions >= 2:
-        # Force a difference by swapping membership of one index.
         pool = [i for i in range(n_directions) if i not in a]
         if pool:
             b = sorted(set(a) | {rng.choice(pool)})
@@ -115,33 +120,103 @@ def get_decoder_layers(model: nn.Module) -> nn.ModuleList:
 def project_out_subspace(hidden: torch.Tensor, basis: torch.Tensor) -> torch.Tensor:
     """Remove columns of `basis` `[d, k]` from last-dim of `hidden`."""
     b = basis.to(device=hidden.device, dtype=hidden.dtype)
-    # coeffs: [..., k]
     coeffs = torch.matmul(hidden, b)
     proj = torch.matmul(coeffs, b.transpose(0, 1))
     return hidden - proj
 
 
-def _ablation_hook(basis: torch.Tensor):
-    def hook(_module, _inputs, output):
-        if isinstance(output, tuple):
-            hidden = output[0]
-            ablated = project_out_subspace(hidden, basis)
-            return (ablated,) + output[1:]
-        return project_out_subspace(output, basis)
+class AblationController:
+    """Permanent layer hooks with a swappable active basis.
 
-    return hook
+    When inactive, still runs a zero-basis projection so the hook is always
+    present. Each `set_basis` / `clear` assigns a *new* tensor (no in-place
+    mutation of a tensor already used in the autograd graph).
+    """
+
+    def __init__(self, model: nn.Module, *, d_model: int, max_rank: int):
+        self.model = model
+        self.d_model = d_model
+        self.max_rank = max(1, max_rank)
+        self._device = torch.device("cpu")
+        self._dtype = torch.float32
+        # Distinct tensor object per mode; never mutated in-place after use.
+        self._current_basis = torch.zeros(d_model, 1)
+        self._handles: list = []
+
+    def install(self, device: torch.device | None = None, dtype: torch.dtype | None = None) -> None:
+        if self._handles:
+            return
+        if device is not None:
+            self._device = device
+        if dtype is not None:
+            self._dtype = dtype
+        self._current_basis = torch.zeros(
+            self.d_model, 1, device=self._device, dtype=self._dtype
+        )
+        layers = get_decoder_layers(self.model)
+
+        def make_hook():
+            controller = self
+
+            def hook(_module, _inputs, output):
+                basis = controller._current_basis
+                if isinstance(output, tuple):
+                    hidden = output[0]
+                    ablated = project_out_subspace(hidden, basis)
+                    return (ablated,) + output[1:]
+                return project_out_subspace(output, basis)
+
+            return hook
+
+        self._handles = [layer.register_forward_hook(make_hook()) for layer in layers]
+
+    def remove(self) -> None:
+        for handle in self._handles:
+            handle.remove()
+        self._handles = []
+
+    def clear(self) -> None:
+        """Identity ablation via a fresh zero basis (for clean forwards)."""
+        self._current_basis = torch.zeros(
+            self.d_model, 1, device=self._device, dtype=self._dtype
+        )
+
+    def set_basis(self, basis: torch.Tensor) -> None:
+        """Activate ablation with orthonormal basis `[d_model, k]`."""
+        if basis.ndim != 2:
+            raise ValueError(f"basis must be [d, k], got {tuple(basis.shape)}")
+        d, k = basis.shape
+        if d != self.d_model:
+            raise ValueError(f"basis d_model={d} != controller d_model={self.d_model}")
+        if k > self.max_rank:
+            raise ValueError(f"basis rank {k} > max_rank {self.max_rank}")
+        # Clone into a new tensor so prior forwards keep their graph inputs.
+        self._current_basis = (
+            basis.detach().to(device=self._device, dtype=self._dtype).contiguous().clone()
+        )
+
+    @contextmanager
+    def ablate(self, basis: torch.Tensor):
+        self.set_basis(basis)
+        try:
+            yield
+        finally:
+            self.clear()
 
 
+# Back-compat alias used by older call sites / docs.
 @contextmanager
 def global_activation_ablation(model: nn.Module, basis: torch.Tensor):
-    """Context manager: ablate `basis` at every decoder layer (all positions)."""
-    layers = get_decoder_layers(model)
-    handles = [layer.register_forward_hook(_ablation_hook(basis)) for layer in layers]
+    """One-shot register/remove hooks (unsafe with gradient checkpointing)."""
+    controller = AblationController(
+        model, d_model=basis.shape[0], max_rank=max(basis.shape[1], 1)
+    )
+    controller.install(device=basis.device)
     try:
-        yield
+        with controller.ablate(basis):
+            yield
     finally:
-        for handle in handles:
-            handle.remove()
+        controller.remove()
 
 
 def response_token_mask(labels: torch.Tensor) -> torch.Tensor:
@@ -154,14 +229,9 @@ def kl_div_logits(
     teacher_logits: torch.Tensor,
     token_mask: torch.Tensor,
 ) -> torch.Tensor:
-    """Mean KL(student || teacher) over masked positions.
-
-    `log_student` is log-softmax logits `[B, T, V]`; `teacher_logits` are raw
-    logits (softmax taken inside).
-    """
+    """Mean KL(student || teacher) over masked positions."""
     log_p = log_student
     q = F.softmax(teacher_logits.float(), dim=-1)
-    # kl_div expects log-probs input vs probs target
     token_kl = F.kl_div(log_p, q, reduction="none").sum(dim=-1)  # [B, T]
     masked = token_kl[token_mask]
     if masked.numel() == 0:
@@ -177,16 +247,8 @@ def consistency_kl_loss(
     *,
     mutual: bool = True,
 ) -> torch.Tensor:
-    """Encourage clean / mask1 / mask2 next-token dists to agree on response tokens.
-
-    Default (mutual=True): average of directed KLs among all three pairs, with
-    stop-grad on the KL *target* so each side is pulled toward the others'
-    frozen distributions.
-
-    mutual=False: only KL(m1||clean)+KL(m2||clean)+KL(m1||m2) with clean/m2 as targets.
-    """
+    """Encourage clean / mask1 / mask2 next-token dists to agree on response tokens."""
     mask = response_token_mask(labels)
-    # Use float32 softmax for stable KL in bf16 training.
     log_c = F.log_softmax(logits_clean.float(), dim=-1)
     log_1 = F.log_softmax(logits_m1.float(), dim=-1)
     log_2 = F.log_softmax(logits_m2.float(), dim=-1)

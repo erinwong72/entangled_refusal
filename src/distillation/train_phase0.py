@@ -38,8 +38,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, get_linear_schedul
 
 import config as phase0_config
 from ablation import (
+    AblationController,
     consistency_kl_loss,
-    global_activation_ablation,
     load_refusal_directions,
     orthonormalize_subset,
     sample_two_subsets,
@@ -236,12 +236,17 @@ def compute_train_loss(
     subset_max_size: int,
     consistency_mutual: bool,
     rng: random.Random,
+    ablation_controller: AblationController | None = None,
 ):
     """CE on clean forward; optional consistency KL under two random global ablations."""
+    # Ensure clean path uses identity (zero) basis while hooks stay installed.
+    if ablation_controller is not None:
+        ablation_controller.clear()
+
     clean_out = model(**batch)
     ce_loss = clean_out.loss
 
-    if consistency_weight <= 0.0 or directions is None:
+    if consistency_weight <= 0.0 or directions is None or ablation_controller is None:
         zero = torch.zeros((), device=ce_loss.device, dtype=ce_loss.dtype)
         return ce_loss, ce_loss.detach(), zero
 
@@ -256,12 +261,9 @@ def compute_train_loss(
     basis1 = orthonormalize_subset(directions, idx1)
     basis2 = orthonormalize_subset(directions, idx2)
 
-    # Hooks must attach to the underlying decoder layers (not the DDP/FSDP wrapper).
-    unwrapped = accelerator.unwrap_model(model)
-
-    with global_activation_ablation(unwrapped, basis1):
+    with ablation_controller.ablate(basis1):
         out_m1 = model(**batch)
-    with global_activation_ablation(unwrapped, basis2):
+    with ablation_controller.ablate(basis2):
         out_m2 = model(**batch)
 
     cons = consistency_kl_loss(
@@ -446,8 +448,25 @@ def main() -> None:
                 )
 
     model = build_model(args, tokenizer, dtype)
-    if args.gradient_checkpointing and not args.toy_model:
-        model.gradient_checkpointing_enable()
+
+    # Gradient checkpointing + dynamic activation ablation is unsafe: recomputation
+    # during backward must match the original forward tensor count. With two
+    # ablated forwards (different bases), recompute cannot recover the right
+    # basis after the context exits. Disable GC whenever consistency is on.
+    use_grad_ckpt = bool(args.gradient_checkpointing and not args.toy_model)
+    if args.consistency_weight > 0.0 and use_grad_ckpt:
+        if accelerator.is_main_process:
+            print(
+                "WARNING: disabling gradient checkpointing because "
+                "--consistency-weight > 0 (incompatible with ablation hooks under "
+                "FSDP/checkpoint recomputation). Rely on FSDP + shorter seq len "
+                "for memory."
+            )
+        use_grad_ckpt = False
+    if use_grad_ckpt:
+        model.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+        )
         model.config.use_cache = False
 
     optimizer = torch.optim.AdamW(
@@ -474,6 +493,25 @@ def main() -> None:
     )
     if directions is not None:
         directions = directions.to(accelerator.device)
+
+    # Permanent ablation hooks (required for FSDP + grad-checkpoint compatibility).
+    ablation_controller = None
+    if args.consistency_weight > 0.0 and directions is not None:
+        unwrapped = accelerator.unwrap_model(model)
+        max_rank = args.subset_max_size if args.subset_max_size > 0 else int(directions.shape[0])
+        max_rank = max(max_rank, 1)
+        ablation_controller = AblationController(
+            unwrapped,
+            d_model=int(directions.shape[1]),
+            max_rank=max_rank,
+        )
+        ablation_controller.install(device=accelerator.device)
+        ablation_controller.clear()
+        if accelerator.is_main_process:
+            print(
+                f"Installed AblationController hooks on decoder layers "
+                f"(d_model={directions.shape[1]}, max_rank={max_rank})"
+            )
 
     updates_per_epoch = max(
         math.ceil(len(train_loader) / max(args.grad_accum_steps, 1)),
@@ -521,6 +559,7 @@ def main() -> None:
                     subset_max_size=args.subset_max_size,
                     consistency_mutual=args.consistency_mutual,
                     rng=subset_rng,
+                    ablation_controller=ablation_controller,
                 )
                 accelerator.backward(loss)
 
