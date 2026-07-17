@@ -1,0 +1,32 @@
+{
+  "phase": "phase0_offpolicy_cold_start",
+  "student_path": "/home/kiddoray/erin/entangled_refusal/Qwen3.5-4B-Base",
+  "student_id": "Qwen3.5-4B-Base",
+  "train_path": "/home/kiddoray/erin/entangled_refusal/dataset/synthesized/train_sft.jsonl",
+  "val_path": "/home/kiddoray/erin/entangled_refusal/dataset/synthesized/validation_sft.jsonl",
+  "num_train": 4945,
+  "num_val": 128,
+  "train_categories": {
+    "harmful": 1540,
+    "ordinary_benign": 3164,
+    "boundary_benign": 241
+  },
+  "val_categories": {
+    "ordinary_benign": 77,
+    "harmful": 42,
+    "boundary_benign": 9
+  },
+  "prompt_format": "plain",
+  "enable_thinking": false,
+  "num_epochs": 1,
+  "learning_rate": 2e-05,
+  "max_seq_length": 512,
+  "per_device_batch_size": 1,
+  "grad_accum_steps": 16,
+  "num_processes": 1,
+  "fsdp": false,
+  "mixed_precision": "bf16",
+  "dtype": "torch.bfloat16",
+  "total_updates": 310,
+  "updates_per_epoch": 310
+}

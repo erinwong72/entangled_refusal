@@ -1,5 +1,5 @@
 #! /bin/bash
-cd ~/erin
+cd ~/erin/entangled_refusal/src/dataset_generation
 
 
 # get args
@@ -18,4 +18,10 @@ if [ -n "$STAGE" ] && [ -n "$SAVE_DIR" ] && [ -n "$BATCH_SIZE" ]; then
 elif [ -n "$STAGE" ] && [ -n "$SAVE_DIR" ]; then
     python curate_dataset.py $STAGE \
     --output-dir $SAVE_DIR
+elif [ -n "$STAGE" ]; then
+    python curate_dataset.py $STAGE
+else
+    echo "Error: Not enough arguments provided"
+    exit 1
 fi
+    
