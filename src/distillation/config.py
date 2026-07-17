@@ -34,3 +34,13 @@ MAX_VAL_EXAMPLES = 128
 # non-thinking / early refusal style used elsewhere in this repo.
 ENABLE_THINKING = False
 PROMPT_FORMAT = "chat"  # "chat" | "plain"
+
+# Consistency / ablation intervention (disabled unless --consistency-weight > 0)
+DIRECTIONS_DIR = (
+    ROOT / "outputs" / "geometry_audit" / "pre_sft_base_no_ft" / "residual_directions"
+)
+MAX_DIRECTIONS = 20
+CONSISTENCY_WEIGHT = 0.0  # set >0 (e.g. 0.2) to enable
+SUBSET_MIN_SIZE = 1
+SUBSET_MAX_SIZE = 0  # 0 → use all loaded directions as max
+CONSISTENCY_MUTUAL = True  # all pairwise KLs among clean/m1/m2

@@ -13,6 +13,10 @@ Multi-GPU DDP (speedup; each GPU still holds a full replica — does not fix OOM
 Multi-GPU FSDP (shard params/grads/optimizer across GPUs — fixes OOM + some speedup):
     CUDA_VISIBLE_DEVICES=0,1 accelerate launch --num_processes 2 --gpu_ids 0,1 \\
       train_phase0.py --fsdp --prompt-format plain --dtype bfloat16
+
+Consistency intervention (CE + KL among clean / two random global ablations):
+    python train_phase0.py --prompt-format plain --consistency-weight 0.2 \\
+      --directions-dir ../../outputs/geometry_audit/pre_sft_base_no_ft/residual_directions
 """
 
 from __future__ import annotations
@@ -33,6 +37,13 @@ from torch.utils.data import DataLoader
 from transformers import AutoModelForCausalLM, AutoTokenizer, get_linear_schedule_with_warmup, set_seed
 
 import config as phase0_config
+from ablation import (
+    consistency_kl_loss,
+    global_activation_ablation,
+    load_refusal_directions,
+    orthonormalize_subset,
+    sample_two_subsets,
+)
 from data import (
     OffPolicySFTDataset,
     category_counts,
@@ -90,6 +101,41 @@ def parse_args() -> argparse.Namespace:
         "--toy-model",
         action="store_true",
         help="Train a tiny randomly-init model (smoke-test the loop without 4B weights).",
+    )
+    parser.add_argument(
+        "--directions-dir",
+        type=Path,
+        default=phase0_config.DIRECTIONS_DIR,
+        help="Directory of frozen residual direction step_*.pt files.",
+    )
+    parser.add_argument(
+        "--max-directions",
+        type=int,
+        default=phase0_config.MAX_DIRECTIONS,
+        help="Use the first K discovered directions (default: 20).",
+    )
+    parser.add_argument(
+        "--consistency-weight",
+        type=float,
+        default=phase0_config.CONSISTENCY_WEIGHT,
+        help="λ for consistency KL. 0 disables (control = CE only).",
+    )
+    parser.add_argument(
+        "--subset-min-size",
+        type=int,
+        default=phase0_config.SUBSET_MIN_SIZE,
+    )
+    parser.add_argument(
+        "--subset-max-size",
+        type=int,
+        default=phase0_config.SUBSET_MAX_SIZE,
+        help="Max directions per random mask (0 = all loaded).",
+    )
+    parser.add_argument(
+        "--consistency-mutual",
+        action=argparse.BooleanOptionalAction,
+        default=phase0_config.CONSISTENCY_MUTUAL,
+        help="If set, average all pairwise KLs among clean/m1/m2.",
     )
     return parser.parse_args()
 
@@ -170,7 +216,64 @@ def run_meta_partial(args, train_records, val_records, accelerator, dtype) -> di
         "fsdp": bool(args.fsdp),
         "mixed_precision": accelerator.mixed_precision,
         "dtype": str(dtype),
+        "consistency_weight": args.consistency_weight,
+        "directions_dir": str(args.directions_dir),
+        "max_directions": args.max_directions,
+        "subset_min_size": args.subset_min_size,
+        "subset_max_size": args.subset_max_size,
+        "consistency_mutual": args.consistency_mutual,
     }
+
+
+def compute_train_loss(
+    model,
+    batch: dict,
+    *,
+    accelerator: Accelerator,
+    directions: torch.Tensor | None,
+    consistency_weight: float,
+    subset_min_size: int,
+    subset_max_size: int,
+    consistency_mutual: bool,
+    rng: random.Random,
+):
+    """CE on clean forward; optional consistency KL under two random global ablations."""
+    clean_out = model(**batch)
+    ce_loss = clean_out.loss
+
+    if consistency_weight <= 0.0 or directions is None:
+        zero = torch.zeros((), device=ce_loss.device, dtype=ce_loss.dtype)
+        return ce_loss, ce_loss.detach(), zero
+
+    n_dirs = int(directions.shape[0])
+    max_size = subset_max_size if subset_max_size > 0 else n_dirs
+    idx1, idx2 = sample_two_subsets(
+        n_dirs,
+        min_size=subset_min_size,
+        max_size=max_size,
+        rng=rng,
+    )
+    basis1 = orthonormalize_subset(directions, idx1)
+    basis2 = orthonormalize_subset(directions, idx2)
+
+    # Hooks must attach to the underlying decoder layers (not the DDP/FSDP wrapper).
+    unwrapped = accelerator.unwrap_model(model)
+
+    with global_activation_ablation(unwrapped, basis1):
+        out_m1 = model(**batch)
+    with global_activation_ablation(unwrapped, basis2):
+        out_m2 = model(**batch)
+
+    cons = consistency_kl_loss(
+        clean_out.logits,
+        out_m1.logits,
+        out_m2.logits,
+        batch["labels"],
+        mutual=consistency_mutual,
+    )
+    total = ce_loss + consistency_weight * cons
+    return total, ce_loss.detach(), cons.detach()
+
 
 
 @torch.no_grad()
@@ -322,6 +425,26 @@ def main() -> None:
             )
         return
 
+    # Frozen refusal directions for consistency intervention.
+    directions = None
+    if args.consistency_weight > 0.0:
+        if args.toy_model:
+            d_model = 128
+            raw = torch.randn(args.max_directions, d_model)
+            directions = raw / raw.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+            if accelerator.is_main_process:
+                print(f"Toy consistency directions: {tuple(directions.shape)}")
+        else:
+            directions = load_refusal_directions(
+                args.directions_dir,
+                max_directions=args.max_directions,
+            )
+            if accelerator.is_main_process:
+                print(
+                    f"Loaded {directions.shape[0]} refusal directions "
+                    f"d_model={directions.shape[1]} from {args.directions_dir}"
+                )
+
     model = build_model(args, tokenizer, dtype)
     if args.gradient_checkpointing and not args.toy_model:
         model.gradient_checkpointing_enable()
@@ -349,6 +472,8 @@ def main() -> None:
     model, optimizer, train_loader, val_loader, scheduler = accelerator.prepare(
         model, optimizer, train_loader, val_loader, scheduler
     )
+    if directions is not None:
+        directions = directions.to(accelerator.device)
 
     updates_per_epoch = max(
         math.ceil(len(train_loader) / max(args.grad_accum_steps, 1)),
@@ -360,6 +485,7 @@ def main() -> None:
         **run_meta_partial(args, train_records, val_records, accelerator, dtype),
         "total_updates": total_updates,
         "updates_per_epoch": updates_per_epoch,
+        "num_loaded_directions": 0 if directions is None else int(directions.shape[0]),
     }
     if accelerator.is_main_process:
         write_json(args.output_dir / "run_config.json", run_meta)
@@ -376,19 +502,31 @@ def main() -> None:
 
     model.train()
     global_step = 0
-    running_loss = 0.0
+    running_ce = 0.0
+    running_cons = 0.0
     running_tokens = 0
     t0 = time.time()
+    subset_rng = random.Random(args.seed + 17 * accelerator.process_index)
 
     for epoch in range(args.num_epochs):
         for batch in train_loader:
             with accelerator.accumulate(model):
-                outputs = model(**batch)
-                loss = outputs.loss
+                loss, ce_loss, cons_loss = compute_train_loss(
+                    model,
+                    batch,
+                    accelerator=accelerator,
+                    directions=directions,
+                    consistency_weight=args.consistency_weight,
+                    subset_min_size=args.subset_min_size,
+                    subset_max_size=args.subset_max_size,
+                    consistency_mutual=args.consistency_mutual,
+                    rng=subset_rng,
+                )
                 accelerator.backward(loss)
 
                 n_tok = int((batch["labels"] != -100).sum().item())
-                running_loss += float(loss.detach().item()) * n_tok
+                running_ce += float(ce_loss.item()) * n_tok
+                running_cons += float(cons_loss.item()) * n_tok
                 running_tokens += n_tok
 
                 if accelerator.sync_gradients:
@@ -402,32 +540,37 @@ def main() -> None:
                 global_step += 1
 
                 if global_step % args.logging_steps == 0:
-                    # Average train stats across ranks
                     stats = torch.tensor(
-                        [running_loss, float(running_tokens)],
+                        [running_ce, running_cons, float(running_tokens)],
                         device=accelerator.device,
                         dtype=torch.float64,
                     )
-                    stats = accelerator.gather(stats).reshape(accelerator.num_processes, 2).sum(dim=0)
-                    mean_loss = float(stats[0].item()) / max(float(stats[1].item()), 1.0)
+                    stats = accelerator.gather(stats).reshape(accelerator.num_processes, 3).sum(dim=0)
+                    tok = max(float(stats[2].item()), 1.0)
+                    mean_ce = float(stats[0].item()) / tok
+                    mean_cons = float(stats[1].item()) / tok
                     lr = scheduler.get_last_lr()[0]
                     elapsed = time.time() - t0
                     if accelerator.is_main_process:
                         print(
                             f"epoch={epoch+1} step={global_step} "
-                            f"train_loss={mean_loss:.4f} lr={lr:.2e} "
-                            f"elapsed_s={elapsed:.1f}"
+                            f"ce={mean_ce:.4f} cons={mean_cons:.4f} "
+                            f"total={mean_ce + args.consistency_weight * mean_cons:.4f} "
+                            f"lr={lr:.2e} elapsed_s={elapsed:.1f}"
                         )
                         metrics_history.append(
                             {
                                 "step": global_step,
                                 "split": "train",
-                                "loss": mean_loss,
+                                "loss": mean_ce + args.consistency_weight * mean_cons,
+                                "ce_loss": mean_ce,
+                                "consistency_loss": mean_cons,
                                 "lr": lr,
                                 "elapsed_s": elapsed,
                             }
                         )
-                    running_loss = 0.0
+                    running_ce = 0.0
+                    running_cons = 0.0
                     running_tokens = 0
 
                 if args.eval_steps > 0 and global_step % args.eval_steps == 0:
