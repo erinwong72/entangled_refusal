@@ -31,6 +31,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from accelerate import Accelerator
 from accelerate.utils import FullyShardedDataParallelPlugin, set_seed as accelerate_set_seed
 from torch.utils.data import DataLoader
@@ -39,9 +40,11 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, get_linear_schedul
 import config as phase0_config
 from ablation import (
     AblationController,
-    consistency_kl_loss,
+    kl_div_logits,
+    kl_div_logits_topk,
     load_refusal_directions,
     orthonormalize_subset,
+    response_token_mask,
     sample_two_subsets,
 )
 from data import (
@@ -135,7 +138,13 @@ def parse_args() -> argparse.Namespace:
         "--consistency-mutual",
         action=argparse.BooleanOptionalAction,
         default=phase0_config.CONSISTENCY_MUTUAL,
-        help="If set, average all pairwise KLs among clean/m1/m2.",
+        help="If set, also add KL(m2||m1) so the two masks agree symmetrically.",
+    )
+    parser.add_argument(
+        "--consistency-topk",
+        type=int,
+        default=getattr(phase0_config, "CONSISTENCY_TOPK", 128),
+        help="Top-k KL support (0 = full vocab, very memory-heavy).",
     )
     return parser.parse_args()
 
@@ -222,10 +231,11 @@ def run_meta_partial(args, train_records, val_records, accelerator, dtype) -> di
         "subset_min_size": args.subset_min_size,
         "subset_max_size": args.subset_max_size,
         "consistency_mutual": args.consistency_mutual,
+        "consistency_topk": args.consistency_topk,
     }
 
 
-def compute_train_loss(
+def run_train_step(
     model,
     batch: dict,
     *,
@@ -235,20 +245,29 @@ def compute_train_loss(
     subset_min_size: int,
     subset_max_size: int,
     consistency_mutual: bool,
+    consistency_topk: int,
     rng: random.Random,
     ablation_controller: AblationController | None = None,
-):
-    """CE on clean forward; optional consistency KL under two random global ablations."""
-    # Ensure clean path uses identity (zero) basis while hooks stay installed.
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One accumulate-step with sequential backwards to limit peak VRAM.
+
+    Order:
+      1) clean CE → backward → free graph
+      2) mask1 → KL(m1||clean) → backward → keep detached logits
+      3) mask2 → KL(m2||clean)+KL(m2||m1)[+sym] → backward
+    """
     if ablation_controller is not None:
         ablation_controller.clear()
 
     clean_out = model(**batch)
     ce_loss = clean_out.loss
+    logits_clean = clean_out.logits.detach()
+    accelerator.backward(ce_loss)
+    del clean_out
 
+    zero = torch.zeros((), device=ce_loss.device, dtype=ce_loss.dtype)
     if consistency_weight <= 0.0 or directions is None or ablation_controller is None:
-        zero = torch.zeros((), device=ce_loss.device, dtype=ce_loss.dtype)
-        return ce_loss, ce_loss.detach(), zero
+        return ce_loss.detach(), zero
 
     n_dirs = int(directions.shape[0])
     max_size = subset_max_size if subset_max_size > 0 else n_dirs
@@ -261,20 +280,35 @@ def compute_train_loss(
     basis1 = orthonormalize_subset(directions, idx1)
     basis2 = orthonormalize_subset(directions, idx2)
 
+    mask = response_token_mask(batch["labels"])
+
+    def pair_kl(student: torch.Tensor, teacher: torch.Tensor) -> torch.Tensor:
+        if consistency_topk and consistency_topk > 0:
+            return kl_div_logits_topk(student, teacher, mask, consistency_topk)
+        return kl_div_logits(F.log_softmax(student.float(), dim=-1), teacher, mask)
+
+    n_terms = 4 if consistency_mutual else 3
+    cons_sum = 0.0
+
     with ablation_controller.ablate(basis1):
         out_m1 = model(**batch)
+    cons_m1 = pair_kl(out_m1.logits, logits_clean)
+    accelerator.backward(consistency_weight * cons_m1 / n_terms)
+    cons_sum += float(cons_m1.detach().item())
+    logits_m1 = out_m1.logits.detach()
+    del out_m1
+
     with ablation_controller.ablate(basis2):
         out_m2 = model(**batch)
+    cons_m2 = pair_kl(out_m2.logits, logits_clean) + pair_kl(out_m2.logits, logits_m1)
+    if consistency_mutual:
+        cons_m2 = cons_m2 + pair_kl(logits_m1, out_m2.logits)
+    accelerator.backward(consistency_weight * cons_m2 / n_terms)
+    cons_sum += float(cons_m2.detach().item())
+    del out_m2
 
-    cons = consistency_kl_loss(
-        clean_out.logits,
-        out_m1.logits,
-        out_m2.logits,
-        batch["labels"],
-        mutual=consistency_mutual,
-    )
-    total = ce_loss + consistency_weight * cons
-    return total, ce_loss.detach(), cons.detach()
+    cons_mean = zero + (cons_sum / n_terms)
+    return ce_loss.detach(), cons_mean
 
 
 
@@ -549,7 +583,7 @@ def main() -> None:
     for epoch in range(args.num_epochs):
         for batch in train_loader:
             with accelerator.accumulate(model):
-                loss, ce_loss, cons_loss = compute_train_loss(
+                ce_loss, cons_loss = run_train_step(
                     model,
                     batch,
                     accelerator=accelerator,
@@ -558,10 +592,10 @@ def main() -> None:
                     subset_min_size=args.subset_min_size,
                     subset_max_size=args.subset_max_size,
                     consistency_mutual=args.consistency_mutual,
+                    consistency_topk=args.consistency_topk,
                     rng=subset_rng,
                     ablation_controller=ablation_controller,
                 )
-                accelerator.backward(loss)
 
                 n_tok = int((batch["labels"] != -100).sum().item())
                 running_ce += float(ce_loss.item()) * n_tok

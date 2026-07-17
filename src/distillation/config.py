@@ -43,4 +43,5 @@ MAX_DIRECTIONS = 20
 CONSISTENCY_WEIGHT = 0.0  # set >0 (e.g. 0.2) to enable
 SUBSET_MIN_SIZE = 1
 SUBSET_MAX_SIZE = 2  # for now max sample 2 directions # 0 → use all loaded directions as max
-CONSISTENCY_MUTUAL = True  # all pairwise KLs among clean/m1/m2
+CONSISTENCY_MUTUAL = True  # also KL(m2||m1)
+CONSISTENCY_TOPK = 128  # 0 = full vocab (OOM-prone on Qwen)

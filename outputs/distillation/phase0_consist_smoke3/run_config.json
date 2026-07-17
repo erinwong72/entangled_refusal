@@ -30,6 +30,7 @@
   "subset_min_size": 1,
   "subset_max_size": 2,
   "consistency_mutual": true,
+  "consistency_topk": 64,
   "total_updates": 4,
   "updates_per_epoch": 4,
   "num_loaded_directions": 20

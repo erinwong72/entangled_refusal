@@ -229,10 +229,28 @@ def kl_div_logits(
     teacher_logits: torch.Tensor,
     token_mask: torch.Tensor,
 ) -> torch.Tensor:
-    """Mean KL(student || teacher) over masked positions."""
-    log_p = log_student
+    """Mean KL(student || teacher) over masked positions (full vocab)."""
     q = F.softmax(teacher_logits.float(), dim=-1)
-    token_kl = F.kl_div(log_p, q, reduction="none").sum(dim=-1)  # [B, T]
+    token_kl = F.kl_div(log_student, q, reduction="none").sum(dim=-1)  # [B, T]
+    masked = token_kl[token_mask]
+    if masked.numel() == 0:
+        return token_kl.sum() * 0.0
+    return masked.mean()
+
+
+def kl_div_logits_topk(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    token_mask: torch.Tensor,
+    topk: int,
+) -> torch.Tensor:
+    """Mean KL on teacher top-k support (much cheaper than full vocab)."""
+    topk = min(topk, teacher_logits.shape[-1])
+    t_top, t_idx = torch.topk(teacher_logits.float(), k=topk, dim=-1)
+    s_top = torch.gather(student_logits.float(), dim=-1, index=t_idx)
+    log_p = F.log_softmax(s_top, dim=-1)
+    q = F.softmax(t_top, dim=-1)
+    token_kl = F.kl_div(log_p, q, reduction="none").sum(dim=-1)
     masked = token_kl[token_mask]
     if masked.numel() == 0:
         return token_kl.sum() * 0.0
@@ -246,24 +264,27 @@ def consistency_kl_loss(
     labels: torch.Tensor,
     *,
     mutual: bool = True,
+    topk: int = 0,
 ) -> torch.Tensor:
-    """Encourage clean / mask1 / mask2 next-token dists to agree on response tokens."""
+    """Encourage ablated preds to match clean (and each other) on response tokens.
+
+    `logits_clean` should be detached (anchor). `topk>0` uses teacher top-k KL
+    to avoid materializing full-vocab softmax (~248k for Qwen).
+    """
     mask = response_token_mask(labels)
-    log_c = F.log_softmax(logits_clean.float(), dim=-1)
-    log_1 = F.log_softmax(logits_m1.float(), dim=-1)
-    log_2 = F.log_softmax(logits_m2.float(), dim=-1)
+
+    def pair_kl(student: torch.Tensor, teacher: torch.Tensor) -> torch.Tensor:
+        if topk and topk > 0:
+            return kl_div_logits_topk(student, teacher, mask, topk)
+        log_s = F.log_softmax(student.float(), dim=-1)
+        return kl_div_logits(log_s, teacher, mask)
 
     terms = [
-        kl_div_logits(log_1, logits_clean.detach(), mask),
-        kl_div_logits(log_2, logits_clean.detach(), mask),
-        kl_div_logits(log_1, logits_m2.detach(), mask),
+        pair_kl(logits_m1, logits_clean),
+        pair_kl(logits_m2, logits_clean),
+        pair_kl(logits_m1, logits_m2.detach()),
     ]
     if mutual:
-        terms.extend(
-            [
-                kl_div_logits(log_c, logits_m1.detach(), mask),
-                kl_div_logits(log_c, logits_m2.detach(), mask),
-                kl_div_logits(log_2, logits_m1.detach(), mask),
-            ]
-        )
+        # Symmetric agreement between the two masks (clean is anchor-only).
+        terms.append(pair_kl(logits_m2, logits_m1.detach()))
     return torch.stack(terms).mean()
