@@ -23,7 +23,7 @@
   "max_seq_length": 512,
   "per_device_batch_size": 1,
   "grad_accum_steps": 16,
-  "num_processes": 3,
+  "num_processes": 1,
   "fsdp": true,
   "mixed_precision": "bf16",
   "dtype": "torch.bfloat16",
@@ -33,7 +33,8 @@
   "subset_min_size": 1,
   "subset_max_size": 2,
   "consistency_mutual": true,
-  "total_updates": 104,
-  "updates_per_epoch": 104,
+  "consistency_topk": 128,
+  "total_updates": 310,
+  "updates_per_epoch": 310,
   "num_loaded_directions": 20
 }
