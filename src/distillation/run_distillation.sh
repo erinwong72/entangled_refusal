@@ -5,7 +5,7 @@ PARALLEL=$1
 
 if [ "$PARALLEL" == "true" ]; then
     # same hyperparams as control, plus consistency
-    CUDA_VISIBLE_DEVICES=0,1,2,3 accelerate launch --num_processes 4 --gpu_ids 0,1,2,3 \
+    CUDA_VISIBLE_DEVICES=0,2,3 accelerate launch --num_processes 3 --gpu_ids 0,2,3 \
     train_phase0.py \
     --fsdp \
     --student-path ~/erin/entangled_refusal/Qwen3.5-4B-Base \

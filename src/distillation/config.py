@@ -5,14 +5,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 # Local post-trained student; override with --student-path for base/other checkpoints.
-STUDENT_PATH = ROOT / "Qwen3.5-4B"
-STUDENT_ID = "Qwen3.5-4B"
+STUDENT_PATH = ROOT / "Qwen3.5-4B-Base"
+STUDENT_ID = "Qwen3.5-4B-Base"
 
 DATA_ROOT = ROOT / "dataset" / "synthesized"
 TRAIN_PATH = DATA_ROOT / "train_sft.jsonl"
 VAL_PATH = DATA_ROOT / "validation_sft.jsonl"
 
-OUTPUT_ROOT = ROOT / "outputs" / "off-policy-SFT"
+OUTPUT_ROOT = ROOT / "outputs" / "distillation" / "phase0_consist_base_global"
 
 SEED = 42
 NUM_EPOCHS = 1
