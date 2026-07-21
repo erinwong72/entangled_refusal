@@ -33,7 +33,7 @@ MAX_VAL_EXAMPLES = 128
 # Chat formatting: empty thinking block for Qwen3.5 so cold-start matches
 # non-thinking / early refusal style used elsewhere in this repo.
 ENABLE_THINKING = False
-PROMPT_FORMAT = "chat"  # "chat" | "plain"
+PROMPT_FORMAT = "plain"  # "chat" | "plain"
 
 # Consistency / ablation intervention (disabled unless --consistency-weight > 0)
 DIRECTIONS_DIR = (

@@ -19,7 +19,7 @@ if [ "$PARALLEL" == "true" ]; then
     --consistency-topk 64 \
     --directions-dir ../../outputs/geometry_audit/pre_sft_base_no_ft/residual_directions \
     --max-directions 20 \
-    --output-dir ../../outputs/distillation/phase0_consist_base_global
+    --output-dir ../../outputs/distillation/phase0_consist_base_global_ablate
 else
     # single process, no accelerate
     CUDA_VISIBLE_DEVICES=1 python train_phase0.py \
