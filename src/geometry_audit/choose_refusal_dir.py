@@ -9,9 +9,10 @@ from tqdm import tqdm
 from utils import *
 
 def run_activation_cache(model, token_bundle: dict, split_name: str, label: str) -> dict:
+    """Load ``{split}_{label}.pt`` from CACHE_ROOT, or compute and save it."""
     cache_path = cache_payload_path(split_name, label)
     if cache_path.exists():
-        return torch.load(cache_path)
+        return torch.load(cache_path, map_location="cpu", weights_only=False)
 
     activation_chunks = defaultdict(list)
     input_ids = token_bundle["input_ids"]
@@ -44,8 +45,21 @@ def run_activation_cache(model, token_bundle: dict, split_name: str, label: str)
         "records": token_bundle["records"],
         "cache": {key: torch.cat(chunks, dim=0) for key, chunks in activation_chunks.items()},
     }
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(payload, cache_path)
     return payload
+
+
+def ensure_activation_store(model, tokenized_splits: dict) -> dict:
+    """Load or regenerate activation payloads for every split/label in ``tokenized_splits``."""
+    activation_store: dict[str, dict[str, dict]] = {}
+    for split_name, class_buckets in tokenized_splits.items():
+        activation_store[split_name] = {}
+        for label, token_bundle in class_buckets.items():
+            activation_store[split_name][label] = run_activation_cache(
+                model, token_bundle, split_name, label
+            )
+    return activation_store
 
 # extract vectors from activations at a specific relative token position
 def extract_relative_vectors(cache_payload: dict, act_name: str, layer: int, rel_pos: int) -> torch.Tensor | None:

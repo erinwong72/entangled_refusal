@@ -16,10 +16,10 @@ from eval_jailbreaks import (
     resolve_eval_ablation,
     run_activation_jailbreak_eval,
 )
+from choose_refusal_dir import ensure_activation_store
 from residual_refusal import run_residual_discovery
 from utils import (
     build_split_records,
-    load_activations,
     load_synthesized_records,
     tokenize_records,
 )
@@ -128,7 +128,7 @@ def load_and_tokenize_splits(tokenizer):
 
 
 def run_residual_audit(model, tokenized_splits, args, asr_callback=None):
-    activation_store = load_activations(config.CACHE_ROOT)
+    activation_store = ensure_activation_store(model, tokenized_splits)
     residual_df, residual_history = run_residual_discovery(
         model,
         tokenized_splits,

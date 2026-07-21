@@ -267,14 +267,13 @@ def get_refusal_similarity(
 
 def find_causal_directions(model, tokenized_splits, activations=None, log_level: int = 0, step: int = None) -> pd.DataFrame:
     """Rank the top causal directions for refusal based on COSMIC-style intervention evaluation and return the top candidates."""
-    if activations is None:
-        activation_store = {}
-        for split_name, class_buckets in tokenized_splits.items():
-            activation_store[split_name] = {}
-            for label, token_bundle in class_buckets.items():
-                activation_store[split_name][label] = run_activation_cache(model, token_bundle, split_name, label)
-    else:
-        activation_store = activations
+    from choose_refusal_dir import ensure_activation_store
+
+    activation_store = (
+        activations
+        if activations is not None
+        else ensure_activation_store(model, tokenized_splits)
+    )
     candidate_df = build_candidate_table(model, activation_store)
     scalar_candidate_cols = [
         "act_name",
