@@ -270,27 +270,6 @@ def tokenize_records(
         "records": records,
     }
 
-def load_activations(path: Path) -> dict:
-    """Load activation payloads saved as ``{split_name}_{label}.pt`` files."""
-    path = Path(path)
-    if not path.is_dir():
-        raise FileNotFoundError(f"Activation cache directory does not exist: {path}")
-
-    activations: dict[str, dict[str, dict]] = {}
-    for cache_path in sorted(path.glob("*.pt")):
-        # e.g. probe_train_harmful.pt -> ("probe_train", "harmful")
-        split_name, label = cache_path.stem.rsplit("_", 1)
-        activations.setdefault(split_name, {})[label] = torch.load(
-            cache_path,
-            map_location="cpu",
-            weights_only=False,
-        )
-
-    if not activations:
-        raise FileNotFoundError(f"No .pt activation cache files found in {path}")
-
-    return activations
-
 ## UTILITY FUNCTIONS
 def safe_normalize(vector: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
     return vector / vector.norm().clamp_min(eps)
