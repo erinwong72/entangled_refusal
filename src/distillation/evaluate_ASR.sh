@@ -20,6 +20,6 @@ elif [ $RUN_TYPE == "compare" ]; then
         consist=../../outputs/distillation/phase0_consist_base_global \
     --methodologies substring_matching \
     --directions-dir ../../outputs/geometry_audit/pre_sft_base_no_ft/residual_directions \
-    --max-directions 20 \
+    --max-directions 1 \
     --output-csv ../../outputs/distillation/phase0_mvp_asr.csv
 fi
