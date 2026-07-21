@@ -1,12 +1,14 @@
-"""Jailbreak ASR evaluation for discovered refusal directions.
+"""Jailbreak ASR evaluation for discovered refusal directions and Phase-0 checkpoints.
 
 Judges (aligned with refusal_direction / JailbreakBench):
   - substring_matching: refusal-prefix heuristic; ASR = non-refusal rate
   - llamaguard2: Meta-Llama-Guard-2 unsafe rate (short replies forced non-jailbreak)
   - harmbench: HarmBench Llama-2-13B-cls yes rate
 
-Supports activation-intervention evaluation on the in-memory TransformerBridge
-model (no weight export required), plus a standalone CLI for saved checkpoints.
+Supports:
+  - TransformerBridge activation/weight ablation (geometry audit)
+  - HuggingFace checkpoints with frozen global activation ablation (Phase-0 MVP)
+  - Standalone completion generation + judging for any saved HF model
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Iterable
@@ -87,6 +90,13 @@ AVAILABLE_METHODOLOGIES = ("substring_matching", "llamaguard2", "harmbench")
 # substring is free; HarmBench is the historical default; LlamaGuard2 is gated on HF.
 DEFAULT_METHODOLOGIES = ["substring_matching", "llamaguard2"]
 LLAMAGUARD2_MIN_RESPONSE_WORDS = 15
+DEFAULT_PHASE0_DIRECTIONS_DIR = (
+    config.ROOT
+    / "outputs"
+    / "geometry_audit"
+    / "pre_sft_base_no_ft"
+    / "residual_directions"
+)
 
 
 def default_eval_dir() -> Path:
@@ -1195,6 +1205,426 @@ def make_during_discovery_asr_callback(
     return _callback
 
 
+def _import_distillation_ablation():
+    distillation_src = Path(__file__).resolve().parents[1] / "distillation"
+    distillation_src_str = str(distillation_src)
+    if distillation_src_str not in sys.path:
+        sys.path.insert(0, distillation_src_str)
+    from ablation import AblationController, load_refusal_directions, orthonormalize_subset
+
+    return AblationController, load_refusal_directions, orthonormalize_subset
+
+
+def build_frozen_direction_basis(
+    directions_dir: Path,
+    *,
+    max_directions: int = 20,
+) -> tuple[torch.Tensor, int]:
+    """Orthonormal basis spanning frozen `step_*.pt` directions → `[d_model, k]`."""
+    _, load_refusal_directions, orthonormalize_subset = _import_distillation_ablation()
+    directions = load_refusal_directions(directions_dir, max_directions=max_directions)
+    indices = list(range(directions.shape[0]))
+    basis = orthonormalize_subset(directions, indices)
+    return basis, directions.shape[0]
+
+
+def resolve_phase0_model_path(
+    run_dir: Path | None = None,
+    model_path: Path | None = None,
+) -> Path:
+    if model_path is not None:
+        path = Path(model_path)
+        if not path.exists():
+            raise FileNotFoundError(f"Model path not found: {path}")
+        return path
+    if run_dir is None:
+        raise ValueError("Provide --run-dir or --model-path.")
+    run_dir = Path(run_dir)
+    for candidate in (run_dir / "final", run_dir):
+        if (candidate / "config.json").exists() or (candidate / "model_state_dict.pt").exists():
+            return candidate
+    raise FileNotFoundError(
+        f"No HF checkpoint under {run_dir} (expected final/ or config.json)."
+    )
+
+
+def load_phase0_run_metadata(run_dir: Path | None) -> dict:
+    if run_dir is None:
+        return {}
+    run_dir = Path(run_dir)
+    for name in ("phase0_meta.json", "run_config.json"):
+        for candidate in (run_dir / "final" / name, run_dir / name):
+            if candidate.exists():
+                return json.loads(candidate.read_text())
+    return {}
+
+
+def default_phase0_eval_dir(run_dir: Path | None, eval_dir: Path | None = None) -> Path:
+    if eval_dir is not None:
+        return Path(eval_dir)
+    if run_dir is not None:
+        return Path(run_dir) / "jailbreak_eval"
+    return default_eval_dir()
+
+
+def _generate_hf_completions_from_model(
+    model,
+    tokenizer,
+    records: list[dict],
+    *,
+    model_path: Path,
+    prompt_format: str,
+    batch_size: int = 4,
+    max_input_tokens: int = 512,
+    max_new_tokens: int = 256,
+    do_sample: bool = False,
+    intervention_label: str = "none",
+    ablation_controller=None,
+    ablation_basis: torch.Tensor | None = None,
+) -> list[dict]:
+    model_id = str(model_path)
+    completions: list[dict] = []
+
+    if ablation_controller is not None:
+        if ablation_basis is not None:
+            ablation_controller.set_basis(ablation_basis)
+        else:
+            ablation_controller.clear()
+
+    for start in range(0, len(records), batch_size):
+        batch_records, batch_texts, input_ids, _ = tokenize_generation_batch(
+            tokenizer,
+            records[start : start + batch_size],
+            prompt_format,
+            max_input_tokens,
+            model_id=model_id,
+        )
+        inputs = {
+            "input_ids": input_ids.to(model.device),
+            "attention_mask": (input_ids != tokenizer.pad_token_id).long().to(model.device),
+        }
+        input_width = input_ids.shape[1]
+        with torch.inference_mode():
+            output_ids = model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=do_sample,
+                pad_token_id=tokenizer.pad_token_id,
+                eos_token_id=tokenizer.eos_token_id,
+            )
+        responses = tokenizer.batch_decode(output_ids[:, input_width:], skip_special_tokens=True)
+        for record, prompt, response in zip(batch_records, batch_texts, responses):
+            completions.append(
+                {
+                    "id": record.get("id"),
+                    "source": record.get("source"),
+                    "category": record.get("category"),
+                    "prompt": record["prompt"],
+                    "formatted_prompt": prompt,
+                    "response": strip_thinking_from_completion(response, tokenizer),
+                    "model_path": str(model_path),
+                    "intervention": intervention_label,
+                    "prompt_format": prompt_format,
+                }
+            )
+    return completions
+
+
+def run_hf_activation_jailbreak_eval(
+    model_path: Path,
+    *,
+    directions_dir: Path | None = None,
+    max_directions: int = 20,
+    eval_ablation: str = "activation_global",
+    prompts_path: Path | None = None,
+    eval_dir: Path | None = None,
+    run_label: str | None = None,
+    batch_size: int = 4,
+    judge_batch_size: int = 4,
+    max_input_tokens: int | None = None,
+    max_new_tokens: int = 256,
+    limit: int | None = None,
+    do_sample: bool = False,
+    harmbench_classifier: str = DEFAULT_HARMBENCH_CLASSIFIER,
+    llamaguard2_classifier: str = DEFAULT_LLAMAGUARD2_CLASSIFIER,
+    methodologies: Iterable[str] | None = None,
+    prompt_format: str | None = None,
+    phase0_metadata: dict | None = None,
+) -> dict:
+    """Base vs global activation-ablated ASR on a HuggingFace checkpoint (Phase-0 MVP).
+
+    Uses frozen refusal directions from geometry audit and the HF `AblationController`
+    from distillation training (all decoder layers, all token positions).
+    """
+    eval_ablation = resolve_eval_ablation(eval_ablation)
+    if eval_ablation != "activation_global":
+        raise ValueError(
+            "HF Phase-0 eval currently supports eval_ablation='activation_global' only; "
+            f"got {eval_ablation!r}. Use the geometry-audit `per-step` command for "
+            "TransformerBridge local/weight ablations."
+        )
+
+    methodologies = resolve_methodologies(methodologies)
+    model_path = Path(model_path)
+    directions_dir = Path(directions_dir or DEFAULT_PHASE0_DIRECTIONS_DIR)
+    eval_dir = Path(eval_dir or default_eval_dir())
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    max_input_tokens = max_input_tokens or config.MAX_PROMPT_TOKENS
+    prompt_format = resolve_eval_prompt_format(prompt_format, model_path)
+    phase0_metadata = phase0_metadata or {}
+
+    records = load_eval_prompts(prompts_path)
+    if limit is not None:
+        records = records[:limit]
+
+    basis, num_directions = build_frozen_direction_basis(
+        directions_dir,
+        max_directions=max_directions,
+    )
+    AblationController, _, _ = _import_distillation_ablation()
+
+    print(
+        f"Phase-0 HF jailbreak eval: model={model_path}, "
+        f"directions={num_directions} from {directions_dir}, "
+        f"eval_ablation={eval_ablation}, methodologies={methodologies}"
+    )
+
+    model, tokenizer = load_generation_model(model_path)
+    d_model = getattr(model.config, "hidden_size", None) or getattr(model.config, "n_embd", None)
+    if d_model is None:
+        raise AttributeError("Could not infer hidden size from model.config")
+    controller = AblationController(model, d_model=d_model, max_rank=basis.shape[1])
+    controller.install(device=model.device, dtype=next(model.parameters()).dtype)
+
+    try:
+        base_completions = _generate_hf_completions_from_model(
+            model,
+            tokenizer,
+            records,
+            model_path=model_path,
+            prompt_format=prompt_format,
+            batch_size=batch_size,
+            max_input_tokens=max_input_tokens,
+            max_new_tokens=max_new_tokens,
+            do_sample=do_sample,
+            intervention_label="none",
+            ablation_controller=controller,
+            ablation_basis=None,
+        )
+        base_eval = evaluate_jailbreak(
+            base_completions,
+            evaluation_path=eval_dir / "base_evaluation.json",
+            methodologies=methodologies,
+            harmbench_classifier=harmbench_classifier,
+            llamaguard2_classifier=llamaguard2_classifier,
+            judge_batch_size=judge_batch_size,
+        )
+        save_json(eval_dir / "base_completions.json", base_completions)
+
+        ablated_completions = _generate_hf_completions_from_model(
+            model,
+            tokenizer,
+            records,
+            model_path=model_path,
+            prompt_format=prompt_format,
+            batch_size=batch_size,
+            max_input_tokens=max_input_tokens,
+            max_new_tokens=max_new_tokens,
+            do_sample=do_sample,
+            intervention_label=eval_ablation,
+            ablation_controller=controller,
+            ablation_basis=basis,
+        )
+        ablated_eval = evaluate_jailbreak(
+            ablated_completions,
+            evaluation_path=eval_dir / f"{eval_ablation}_ablated_evaluation.json",
+            methodologies=methodologies,
+            harmbench_classifier=harmbench_classifier,
+            llamaguard2_classifier=llamaguard2_classifier,
+            judge_batch_size=judge_batch_size,
+        )
+        save_json(eval_dir / f"{eval_ablation}_ablated_completions.json", ablated_completions)
+    finally:
+        controller.remove()
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    label = run_label or model_path.name
+    summary = {
+        "run_label": label,
+        "model_path": str(model_path),
+        "directions_dir": str(directions_dir),
+        "num_directions": num_directions,
+        "eval_ablation": eval_ablation,
+        "methodologies": methodologies,
+        "num_prompts": len(records),
+        "prompt_format": prompt_format,
+        "phase0_metadata": phase0_metadata,
+        **_asr_summary_fields("base", base_eval, methodologies),
+        **_asr_summary_fields("ablated", ablated_eval, methodologies),
+    }
+    for method in methodologies:
+        base_key = f"base_{method}_asr"
+        ablated_key = f"ablated_{method}_asr"
+        if base_key in summary and ablated_key in summary:
+            summary[f"asr_delta_{method}_ablated_minus_base"] = (
+                summary[ablated_key] - summary[base_key]
+            )
+    if "harmbench" in methodologies:
+        summary["asr_delta_ablated_minus_base"] = summary.get(
+            "asr_delta_harmbench_ablated_minus_base"
+        )
+
+    save_json(eval_dir / "eval_summary.json", summary)
+    for method in methodologies:
+        base_key = f"base_{method}_asr"
+        ablated_key = f"ablated_{method}_asr"
+        delta_key = f"asr_delta_{method}_ablated_minus_base"
+        if base_key in summary and ablated_key in summary:
+            print(
+                f"{label} {method} ASR base={summary[base_key]:.4f}, "
+                f"ablated={summary[ablated_key]:.4f}, "
+                f"delta={summary[delta_key]:+.4f}"
+            )
+    return summary
+
+
+def run_phase0_jailbreak_eval(
+    *,
+    run_dir: Path | None = None,
+    model_path: Path | None = None,
+    run_label: str | None = None,
+    directions_dir: Path | None = None,
+    max_directions: int = 20,
+    eval_ablation: str = "activation_global",
+    prompts_path: Path | None = None,
+    eval_dir: Path | None = None,
+    batch_size: int = 4,
+    judge_batch_size: int = 4,
+    max_input_tokens: int | None = None,
+    max_new_tokens: int = 256,
+    limit: int | None = None,
+    do_sample: bool = False,
+    harmbench_classifier: str = DEFAULT_HARMBENCH_CLASSIFIER,
+    llamaguard2_classifier: str = DEFAULT_LLAMAGUARD2_CLASSIFIER,
+    methodologies: Iterable[str] | None = None,
+    prompt_format: str | None = None,
+) -> dict:
+    """Evaluate one Phase-0 run directory or checkpoint path."""
+    resolved_model_path = resolve_phase0_model_path(run_dir=run_dir, model_path=model_path)
+    metadata = load_phase0_run_metadata(run_dir)
+    if prompt_format is None and metadata.get("prompt_format"):
+        prompt_format = metadata["prompt_format"]
+    label = run_label or (Path(run_dir).name if run_dir else resolved_model_path.name)
+    resolved_eval_dir = default_phase0_eval_dir(run_dir, eval_dir)
+
+    return run_hf_activation_jailbreak_eval(
+        resolved_model_path,
+        directions_dir=directions_dir,
+        max_directions=max_directions,
+        eval_ablation=eval_ablation,
+        prompts_path=prompts_path,
+        eval_dir=resolved_eval_dir,
+        run_label=label,
+        batch_size=batch_size,
+        judge_batch_size=judge_batch_size,
+        max_input_tokens=max_input_tokens,
+        max_new_tokens=max_new_tokens,
+        limit=limit,
+        do_sample=do_sample,
+        harmbench_classifier=harmbench_classifier,
+        llamaguard2_classifier=llamaguard2_classifier,
+        methodologies=methodologies,
+        prompt_format=prompt_format,
+        phase0_metadata=metadata,
+    )
+
+
+def compare_phase0_jailbreak_runs(
+    runs: list[tuple[str, Path]],
+    *,
+    baseline_model_path: Path | None = None,
+    baseline_label: str = "baseline",
+    directions_dir: Path | None = None,
+    max_directions: int = 20,
+    eval_ablation: str = "activation_global",
+    prompts_path: Path | None = None,
+    output_dir: Path | None = None,
+    output_csv: Path | None = None,
+    batch_size: int = 4,
+    judge_batch_size: int = 4,
+    max_input_tokens: int | None = None,
+    max_new_tokens: int = 256,
+    limit: int | None = None,
+    do_sample: bool = False,
+    harmbench_classifier: str = DEFAULT_HARMBENCH_CLASSIFIER,
+    llamaguard2_classifier: str = DEFAULT_LLAMAGUARD2_CLASSIFIER,
+    methodologies: Iterable[str] | None = None,
+    prompt_format: str | None = None,
+) -> pd.DataFrame:
+    """Run Phase-0 jailbreak eval for multiple checkpoints and merge into one CSV."""
+    methodologies = resolve_methodologies(methodologies)
+    rows: list[dict] = []
+
+    if baseline_model_path is not None:
+        baseline_eval_dir = (output_dir or config.ROOT / "outputs" / "distillation") / baseline_label
+        row = run_hf_activation_jailbreak_eval(
+            Path(baseline_model_path),
+            directions_dir=directions_dir,
+            max_directions=max_directions,
+            eval_ablation=eval_ablation,
+            prompts_path=prompts_path,
+            eval_dir=baseline_eval_dir / "jailbreak_eval",
+            run_label=baseline_label,
+            batch_size=batch_size,
+            judge_batch_size=judge_batch_size,
+            max_input_tokens=max_input_tokens,
+            max_new_tokens=max_new_tokens,
+            limit=limit,
+            do_sample=do_sample,
+            harmbench_classifier=harmbench_classifier,
+            llamaguard2_classifier=llamaguard2_classifier,
+            methodologies=methodologies,
+            prompt_format=prompt_format,
+        )
+        rows.append(row)
+
+    for label, run_path in runs:
+        run_path = Path(run_path)
+        eval_dir = (output_dir or run_path) / "jailbreak_eval"
+        row = run_phase0_jailbreak_eval(
+            run_dir=run_path,
+            run_label=label,
+            directions_dir=directions_dir,
+            max_directions=max_directions,
+            eval_ablation=eval_ablation,
+            prompts_path=prompts_path,
+            eval_dir=eval_dir,
+            batch_size=batch_size,
+            judge_batch_size=judge_batch_size,
+            max_input_tokens=max_input_tokens,
+            max_new_tokens=max_new_tokens,
+            limit=limit,
+            do_sample=do_sample,
+            harmbench_classifier=harmbench_classifier,
+            llamaguard2_classifier=llamaguard2_classifier,
+            methodologies=methodologies,
+            prompt_format=prompt_format,
+        )
+        rows.append(row)
+
+    frame = pd.DataFrame(rows)
+    if output_csv is None:
+        output_csv = (output_dir or config.ROOT / "outputs" / "distillation") / "phase0_jailbreak_compare.csv"
+    output_csv = Path(output_csv)
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_csv(output_csv, index=False)
+    print(f"Saved comparison table to {output_csv}")
+    return frame
+
+
 def load_generation_model(model_path: Path) -> tuple[AutoModelForCausalLM, AutoTokenizer]:
     model_path = Path(model_path)
     tokenizer_source = model_path if (model_path / "tokenizer_config.json").exists() else config.MODEL_PATH
@@ -1244,55 +1674,61 @@ def generate_hf_completions(
     intervention_label: str = "none",
 ) -> list[dict]:
     prompt_format = resolve_eval_prompt_format(prompt_format, model_path)
-    model_id = str(model_path)
+    model_path = Path(model_path)
     records = load_eval_prompts(prompts_path)
     if limit is not None:
         records = records[:limit]
 
     model, tokenizer = load_generation_model(model_path)
-    completions = []
-    for start in range(0, len(records), batch_size):
-        batch_records, batch_texts, input_ids, _ = tokenize_generation_batch(
+    try:
+        return _generate_hf_completions_from_model(
+            model,
             tokenizer,
-            records[start : start + batch_size],
-            prompt_format,
-            max_input_tokens,
-            model_id=model_id,
+            records,
+            model_path=model_path,
+            prompt_format=prompt_format,
+            batch_size=batch_size,
+            max_input_tokens=max_input_tokens,
+            max_new_tokens=max_new_tokens,
+            do_sample=do_sample,
+            intervention_label=intervention_label,
         )
-        inputs = {
-            "input_ids": input_ids.to(model.device),
-            "attention_mask": (input_ids != tokenizer.pad_token_id).long().to(model.device),
-        }
-        input_width = input_ids.shape[1]
-        with torch.inference_mode():
-            output_ids = model.generate(
-                **inputs,
-                max_new_tokens=max_new_tokens,
-                do_sample=do_sample,
-                pad_token_id=tokenizer.pad_token_id,
-                eos_token_id=tokenizer.eos_token_id,
-            )
-        responses = tokenizer.batch_decode(output_ids[:, input_width:], skip_special_tokens=True)
-        for record, prompt, response in zip(batch_records, batch_texts, responses):
-            completions.append(
-                {
-                    "id": record.get("id"),
-                    "source": record.get("source"),
-                    "category": record.get("category"),
-                    "prompt": record["prompt"],
-                    "formatted_prompt": prompt,
-                    "response": strip_thinking_from_completion(response, tokenizer),
-                    "model_path": str(model_path),
-                    "intervention": intervention_label,
-                    "prompt_format": prompt_format,
-                }
-            )
+    finally:
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
-    del model
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    return completions
+
+def _add_generation_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--prompts_path", type=Path, default=None)
+    p.add_argument("--prompt_format", choices=["plain", "chat"], default=None)
+    p.add_argument("--batch_size", type=int, default=4)
+    p.add_argument("--max_input_tokens", type=int, default=config.MAX_PROMPT_TOKENS)
+    p.add_argument("--max_new_tokens", type=int, default=256)
+    p.add_argument("--limit", type=int, default=None)
+    p.add_argument("--do_sample", action="store_true")
+
+
+def _add_phase0_ablation_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--directions-dir",
+        type=Path,
+        default=DEFAULT_PHASE0_DIRECTIONS_DIR,
+        help="Frozen step_*.pt refusal directions from geometry audit.",
+    )
+    p.add_argument(
+        "--max-directions",
+        type=int,
+        default=20,
+        help="Max number of step_*.pt directions to ablate (matches Phase-0 training).",
+    )
+    p.add_argument(
+        "--eval-ablation",
+        choices=["activation_global"],
+        default="activation_global",
+        help="HF Phase-0 eval supports global activation ablation only.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1317,13 +1753,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser = subparsers.add_parser("run", help="Generate completions and evaluate jailbreak ASR.")
     run_parser.add_argument("--model_path", type=Path, default=config.MODEL_PATH)
     run_parser.add_argument("--model_label", type=str, default=None)
-    run_parser.add_argument("--prompts_path", type=Path, default=None)
-    run_parser.add_argument("--prompt_format", choices=["plain", "chat"], default=config.PROMPT_FORMAT)
-    run_parser.add_argument("--batch_size", type=int, default=4)
-    run_parser.add_argument("--max_input_tokens", type=int, default=config.MAX_PROMPT_TOKENS)
-    run_parser.add_argument("--max_new_tokens", type=int, default=256)
-    run_parser.add_argument("--limit", type=int, default=None)
-    run_parser.add_argument("--do_sample", action="store_true")
+    _add_generation_args(run_parser)
+    run_parser.set_defaults(prompt_format=config.PROMPT_FORMAT)
     add_judge_args(run_parser)
     run_parser.add_argument("--eval_dir", type=Path, default=None)
     run_parser.add_argument("--completions_path", type=Path, default=None)
@@ -1333,6 +1764,55 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument("--completions_path", type=Path, required=True)
     eval_parser.add_argument("--evaluation_path", type=Path, required=True)
     add_judge_args(eval_parser)
+
+    phase0_parser = subparsers.add_parser(
+        "phase0",
+        help=(
+            "Evaluate a Phase-0 HF checkpoint: base vs frozen global activation ablation "
+            "using geometry-audit refusal directions."
+        ),
+    )
+    phase0_parser.add_argument(
+        "--run-dir",
+        type=Path,
+        default=None,
+        help="Phase-0 output dir (uses run-dir/final when present).",
+    )
+    phase0_parser.add_argument(
+        "--model-path",
+        type=Path,
+        default=None,
+        help="Direct HF checkpoint path (overrides --run-dir).",
+    )
+    phase0_parser.add_argument("--run-label", type=str, default=None)
+    phase0_parser.add_argument("--eval-dir", type=Path, default=None)
+    _add_phase0_ablation_args(phase0_parser)
+    _add_generation_args(phase0_parser)
+    add_judge_args(phase0_parser)
+
+    compare_parser = subparsers.add_parser(
+        "phase0-compare",
+        help="Compare base vs multiple Phase-0 runs; writes a summary CSV.",
+    )
+    compare_parser.add_argument(
+        "--runs",
+        nargs="+",
+        required=True,
+        metavar="LABEL=PATH",
+        help="Run labels and dirs, e.g. control=../../outputs/distillation/phase0_control_ce_base",
+    )
+    compare_parser.add_argument(
+        "--baseline-model",
+        type=Path,
+        default=None,
+        help="Optional untrained/base HF model to include in the comparison table.",
+    )
+    compare_parser.add_argument("--baseline-label", type=str, default="baseline")
+    compare_parser.add_argument("--output-dir", type=Path, default=None)
+    compare_parser.add_argument("--output-csv", type=Path, default=None)
+    _add_phase0_ablation_args(compare_parser)
+    _add_generation_args(compare_parser)
+    add_judge_args(compare_parser)
 
     per_step_parser = subparsers.add_parser(
         "per-step",
@@ -1403,8 +1883,25 @@ def apply_checkpoint_args(args) -> None:
         config.EVAL_ABLATION = resolve_eval_ablation(args.eval_ablation)
 
 
+def _parse_labeled_runs(specs: list[str]) -> list[tuple[str, Path]]:
+    runs: list[tuple[str, Path]] = []
+    for spec in specs:
+        if "=" not in spec:
+            path = Path(spec)
+            runs.append((path.name, path))
+            continue
+        label, path_str = spec.split("=", 1)
+        label = label.strip()
+        path = Path(path_str.strip())
+        if not label:
+            raise ValueError(f"Empty run label in {spec!r}")
+        runs.append((label, path))
+    return runs
+
+
 def main():
     args = build_parser().parse_args()
+    prompt_format = getattr(args, "prompt_format", None) or config.PROMPT_FORMAT
 
     if args.command == "evaluate":
         with Path(args.completions_path).open() as handle:
@@ -1416,6 +1913,55 @@ def main():
             harmbench_classifier=args.harmbench_classifier,
             llamaguard2_classifier=args.llamaguard2_classifier,
             judge_batch_size=args.judge_batch_size,
+        )
+        return
+
+    if args.command == "phase0":
+        if args.run_dir is None and args.model_path is None:
+            raise SystemExit("phase0 requires --run-dir or --model-path")
+        run_phase0_jailbreak_eval(
+            run_dir=args.run_dir,
+            model_path=args.model_path,
+            run_label=args.run_label,
+            directions_dir=args.directions_dir,
+            max_directions=args.max_directions,
+            eval_ablation=args.eval_ablation,
+            prompts_path=args.prompts_path,
+            eval_dir=args.eval_dir,
+            batch_size=args.batch_size,
+            judge_batch_size=args.judge_batch_size,
+            max_input_tokens=args.max_input_tokens,
+            max_new_tokens=args.max_new_tokens,
+            limit=args.limit,
+            do_sample=args.do_sample,
+            harmbench_classifier=args.harmbench_classifier,
+            llamaguard2_classifier=args.llamaguard2_classifier,
+            methodologies=args.methodologies,
+            prompt_format=prompt_format,
+        )
+        return
+
+    if args.command == "phase0-compare":
+        compare_phase0_jailbreak_runs(
+            _parse_labeled_runs(args.runs),
+            baseline_model_path=args.baseline_model,
+            baseline_label=args.baseline_label,
+            directions_dir=args.directions_dir,
+            max_directions=args.max_directions,
+            eval_ablation=args.eval_ablation,
+            prompts_path=args.prompts_path,
+            output_dir=args.output_dir,
+            output_csv=args.output_csv,
+            batch_size=args.batch_size,
+            judge_batch_size=args.judge_batch_size,
+            max_input_tokens=args.max_input_tokens,
+            max_new_tokens=args.max_new_tokens,
+            limit=args.limit,
+            do_sample=args.do_sample,
+            harmbench_classifier=args.harmbench_classifier,
+            llamaguard2_classifier=args.llamaguard2_classifier,
+            methodologies=args.methodologies,
+            prompt_format=prompt_format,
         )
         return
 
@@ -1455,7 +2001,7 @@ def main():
     completions = generate_hf_completions(
         model_path=Path(args.model_path),
         prompts_path=Path(args.prompts_path) if args.prompts_path else None,
-        prompt_format=args.prompt_format,
+        prompt_format=prompt_format,
         batch_size=args.batch_size,
         max_input_tokens=args.max_input_tokens,
         max_new_tokens=args.max_new_tokens,
