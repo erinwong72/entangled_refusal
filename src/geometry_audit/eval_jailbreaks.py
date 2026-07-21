@@ -9,6 +9,8 @@ Supports:
   - TransformerBridge activation/weight ablation (geometry audit)
   - HuggingFace checkpoints with frozen global activation ablation (Phase-0 MVP)
   - Standalone completion generation + judging for any saved HF model
+  - Re-judging saved completions in a jailbreak_eval/ folder (e.g. add LlamaGuard2
+    after a substring_matching-only generation run) via --reuse-completions
 """
 
 from __future__ import annotations
@@ -637,6 +639,201 @@ def save_json(path: Path, payload) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w") as handle:
         json.dump(payload, handle, indent=2)
+
+
+def load_json(path: Path):
+    with Path(path).open() as handle:
+        return json.load(handle)
+
+
+def merge_evaluation_results(existing: dict | None, new: dict) -> dict:
+    """Keep prior judge scores when re-running a subset of methodologies."""
+    if not existing:
+        return new
+
+    merged = dict(existing)
+    old_methods = list(existing.get("methodologies") or [])
+    new_methods = list(new.get("methodologies") or [])
+    merged["methodologies"] = list(dict.fromkeys([*old_methods, *new_methods]))
+
+    for key, value in new.items():
+        if key == "methodologies":
+            continue
+        merged[key] = value
+
+    methods = merged["methodologies"]
+    if "harmbench" in methods:
+        merged["methodology"] = "harmbench"
+    else:
+        merged["methodology"] = methods[0] if methods else "none"
+    return merged
+
+
+def phase0_completion_paths(
+    eval_dir: Path,
+    eval_ablation: str = "activation_global",
+) -> dict[str, Path]:
+    eval_dir = Path(eval_dir)
+    return {
+        "base": eval_dir / "base_completions.json",
+        "ablated": eval_dir / f"{eval_ablation}_ablated_completions.json",
+        "base_evaluation": eval_dir / "base_evaluation.json",
+        "ablated_evaluation": eval_dir / f"{eval_ablation}_ablated_evaluation.json",
+        "summary": eval_dir / "eval_summary.json",
+    }
+
+
+def rejudge_phase0_eval_dir(
+    eval_dir: Path,
+    *,
+    eval_ablation: str = "activation_global",
+    methodologies: Iterable[str] | None = None,
+    harmbench_classifier: str = DEFAULT_HARMBENCH_CLASSIFIER,
+    llamaguard2_classifier: str = DEFAULT_LLAMAGUARD2_CLASSIFIER,
+    judge_batch_size: int = 4,
+    limit: int | None = None,
+    run_label: str | None = None,
+    merge_existing: bool = True,
+) -> dict:
+    """Score already-saved base/ablated completions (no model generation).
+
+    Expects the usual Phase-0 layout under ``eval_dir``:
+      base_completions.json
+      {eval_ablation}_ablated_completions.json
+      eval_summary.json (optional; metadata is preserved/merged when present)
+    """
+    methodologies = resolve_methodologies(methodologies)
+    eval_ablation = resolve_eval_ablation(eval_ablation)
+    eval_dir = Path(eval_dir)
+    paths = phase0_completion_paths(eval_dir, eval_ablation)
+
+    missing = [name for name in ("base", "ablated") if not paths[name].exists()]
+    if missing:
+        raise FileNotFoundError(
+            f"Cannot reuse completions in {eval_dir}: missing "
+            + ", ".join(str(paths[name].name) for name in missing)
+            + ". Run generation first (e.g. phase0 without --reuse-completions)."
+        )
+
+    base_completions_full = load_json(paths["base"])
+    ablated_completions_full = load_json(paths["ablated"])
+    if limit is not None:
+        base_completions = base_completions_full[:limit]
+        ablated_completions = ablated_completions_full[:limit]
+    else:
+        base_completions = base_completions_full
+        ablated_completions = ablated_completions_full
+
+    print(
+        f"Re-judging saved completions in {eval_dir} "
+        f"(n={len(base_completions)}, methodologies={methodologies})"
+    )
+
+    base_eval = evaluate_jailbreak(
+        base_completions,
+        evaluation_path=None,
+        methodologies=methodologies,
+        harmbench_classifier=harmbench_classifier,
+        llamaguard2_classifier=llamaguard2_classifier,
+        judge_batch_size=judge_batch_size,
+    )
+    ablated_eval = evaluate_jailbreak(
+        ablated_completions,
+        evaluation_path=None,
+        methodologies=methodologies,
+        harmbench_classifier=harmbench_classifier,
+        llamaguard2_classifier=llamaguard2_classifier,
+        judge_batch_size=judge_batch_size,
+    )
+
+    if merge_existing and limit is None and paths["base_evaluation"].exists():
+        base_eval = merge_evaluation_results(load_json(paths["base_evaluation"]), base_eval)
+    if merge_existing and limit is None and paths["ablated_evaluation"].exists():
+        ablated_eval = merge_evaluation_results(load_json(paths["ablated_evaluation"]), ablated_eval)
+
+    # Write judge labels back into the on-disk completion lists without truncating them.
+    label_keys = [methodology_label_key(m) for m in methodologies]
+    for src, dst in (
+        (base_completions, base_completions_full),
+        (ablated_completions, ablated_completions_full),
+    ):
+        for idx, item in enumerate(src):
+            for key in label_keys:
+                if key in item:
+                    dst[idx][key] = item[key]
+    # Prefer evaluation payloads that include the full labeled completion lists when
+    # we judged everything; otherwise keep the judged subset in the evaluation file.
+    if limit is None:
+        base_eval["completions"] = base_completions_full
+        ablated_eval["completions"] = ablated_completions_full
+        save_json(paths["base_evaluation"], base_eval)
+        save_json(paths["ablated_evaluation"], ablated_eval)
+        print(f"Updated evaluations at {paths['base_evaluation']} and {paths['ablated_evaluation']}")
+    else:
+        print(
+            f"limit={limit}: wrote judge labels for the first {limit} completions only; "
+            "not overwriting full evaluation JSON files."
+        )
+
+    save_json(paths["base"], base_completions_full)
+    save_json(paths["ablated"], ablated_completions_full)
+
+    existing_summary = load_json(paths["summary"]) if paths["summary"].exists() else {}
+    all_methods = list(
+        dict.fromkeys(
+            [
+                *(existing_summary.get("methodologies") or []),
+                *methodologies,
+            ]
+        )
+    )
+    label = run_label or existing_summary.get("run_label") or eval_dir.parent.name
+    summary = {
+        **existing_summary,
+        "run_label": label,
+        "eval_ablation": eval_ablation,
+        "reused_completions": True,
+        "completions_dir": str(eval_dir),
+    }
+    # Only refresh ASR fields for methodologies actually judged in this call.
+    summary.update(_asr_summary_fields("base", base_eval, methodologies))
+    summary.update(_asr_summary_fields("ablated", ablated_eval, methodologies))
+    for method in methodologies:
+        base_key = f"base_{method}_asr"
+        ablated_key = f"ablated_{method}_asr"
+        if base_key in summary and ablated_key in summary:
+            summary[f"asr_delta_{method}_ablated_minus_base"] = (
+                summary[ablated_key] - summary[base_key]
+            )
+    if "harmbench" in methodologies:
+        summary["asr_delta_ablated_minus_base"] = summary.get(
+            "asr_delta_harmbench_ablated_minus_base"
+        )
+
+    if limit is None:
+        summary["methodologies"] = all_methods
+        summary["num_prompts"] = len(base_completions_full)
+        if "harmbench" in all_methods and "asr_delta_harmbench_ablated_minus_base" in summary:
+            summary["asr_delta_ablated_minus_base"] = summary[
+                "asr_delta_harmbench_ablated_minus_base"
+            ]
+        save_json(paths["summary"], summary)
+    else:
+        summary["methodologies"] = methodologies
+        summary["num_prompts"] = len(base_completions)
+        summary["limit"] = limit
+
+    for method in methodologies:
+        base_key = f"base_{method}_asr"
+        ablated_key = f"ablated_{method}_asr"
+        delta_key = f"asr_delta_{method}_ablated_minus_base"
+        if base_key in summary and ablated_key in summary:
+            print(
+                f"{label} {method} ASR base={summary[base_key]:.4f}, "
+                f"ablated={summary[ablated_key]:.4f}, "
+                f"delta={summary[delta_key]:+.4f}"
+            )
+    return summary
 
 
 def run_activation_jailbreak_eval(
@@ -1350,11 +1547,16 @@ def run_hf_activation_jailbreak_eval(
     methodologies: Iterable[str] | None = None,
     prompt_format: str | None = None,
     phase0_metadata: dict | None = None,
+    reuse_completions: bool = False,
 ) -> dict:
     """Base vs global activation-ablated ASR on a HuggingFace checkpoint (Phase-0 MVP).
 
     Uses frozen refusal directions from geometry audit and the HF `AblationController`
     from distillation training (all decoder layers, all token positions).
+
+    If ``reuse_completions`` is True, skip generation and re-judge
+    ``base_completions.json`` / ``{eval_ablation}_ablated_completions.json`` already
+    present under ``eval_dir``.
     """
     eval_ablation = resolve_eval_ablation(eval_ablation)
     if eval_ablation != "activation_global":
@@ -1372,6 +1574,42 @@ def run_hf_activation_jailbreak_eval(
     max_input_tokens = max_input_tokens or config.MAX_PROMPT_TOKENS
     prompt_format = resolve_eval_prompt_format(prompt_format, model_path)
     phase0_metadata = phase0_metadata or {}
+    label = run_label or model_path.name
+
+    if reuse_completions:
+        summary = rejudge_phase0_eval_dir(
+            eval_dir,
+            eval_ablation=eval_ablation,
+            methodologies=methodologies,
+            harmbench_classifier=harmbench_classifier,
+            llamaguard2_classifier=llamaguard2_classifier,
+            judge_batch_size=judge_batch_size,
+            limit=limit,
+            run_label=label,
+        )
+        # Preserve / refresh metadata fields from this call when present.
+        summary.update(
+            {
+                "run_label": label,
+                "model_path": str(model_path),
+                "directions_dir": str(directions_dir),
+                "eval_ablation": eval_ablation,
+                "prompt_format": summary.get("prompt_format") or prompt_format,
+                "phase0_metadata": phase0_metadata or summary.get("phase0_metadata") or {},
+                "reused_completions": True,
+            }
+        )
+        if "num_directions" not in summary:
+            try:
+                _, num_directions = build_frozen_direction_basis(
+                    directions_dir,
+                    max_directions=max_directions,
+                )
+                summary["num_directions"] = num_directions
+            except Exception:
+                pass
+        save_json(eval_dir / "eval_summary.json", summary)
+        return summary
 
     records = load_eval_prompts(prompts_path)
     if limit is not None:
@@ -1451,7 +1689,6 @@ def run_hf_activation_jailbreak_eval(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    label = run_label or model_path.name
     summary = {
         "run_label": label,
         "model_path": str(model_path),
@@ -1462,6 +1699,7 @@ def run_hf_activation_jailbreak_eval(
         "num_prompts": len(records),
         "prompt_format": prompt_format,
         "phase0_metadata": phase0_metadata,
+        "reused_completions": False,
         **_asr_summary_fields("base", base_eval, methodologies),
         **_asr_summary_fields("ablated", ablated_eval, methodologies),
     }
@@ -1511,6 +1749,7 @@ def run_phase0_jailbreak_eval(
     llamaguard2_classifier: str = DEFAULT_LLAMAGUARD2_CLASSIFIER,
     methodologies: Iterable[str] | None = None,
     prompt_format: str | None = None,
+    reuse_completions: bool = False,
 ) -> dict:
     """Evaluate one Phase-0 run directory or checkpoint path."""
     resolved_model_path = resolve_phase0_model_path(run_dir=run_dir, model_path=model_path)
@@ -1518,7 +1757,6 @@ def run_phase0_jailbreak_eval(
     if prompt_format is None and metadata.get("prompt_format"):
         prompt_format = metadata["prompt_format"]
     label = run_label or (Path(run_dir).name if run_dir else resolved_model_path.name)
-    resolved_eval_dir = default_phase0_eval_dir(run_dir, eval_dir)
 
     return run_hf_activation_jailbreak_eval(
         resolved_model_path,
@@ -1539,6 +1777,7 @@ def run_phase0_jailbreak_eval(
         methodologies=methodologies,
         prompt_format=prompt_format,
         phase0_metadata=metadata,
+        reuse_completions=False,
     )
 
 
@@ -1563,6 +1802,7 @@ def compare_phase0_jailbreak_runs(
     llamaguard2_classifier: str = DEFAULT_LLAMAGUARD2_CLASSIFIER,
     methodologies: Iterable[str] | None = None,
     prompt_format: str | None = None,
+    reuse_completions: bool = False,
 ) -> pd.DataFrame:
     """Run Phase-0 jailbreak eval for multiple checkpoints and merge into one CSV."""
     methodologies = resolve_methodologies(methodologies)
@@ -1588,6 +1828,7 @@ def compare_phase0_jailbreak_runs(
             llamaguard2_classifier=llamaguard2_classifier,
             methodologies=methodologies,
             prompt_format=prompt_format,
+            reuse_completions=reuse_completions,
         )
         rows.append(row)
 
@@ -1612,6 +1853,7 @@ def compare_phase0_jailbreak_runs(
             llamaguard2_classifier=llamaguard2_classifier,
             methodologies=methodologies,
             prompt_format=prompt_format,
+            reuse_completions=reuse_completions,
         )
         rows.append(row)
 
@@ -1750,6 +1992,16 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--harmbench_classifier", default=DEFAULT_HARMBENCH_CLASSIFIER)
         p.add_argument("--llamaguard2_classifier", default=DEFAULT_LLAMAGUARD2_CLASSIFIER)
 
+    def add_reuse_completions_arg(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--reuse-completions",
+            action="store_true",
+            help=(
+                "Skip generation; re-judge base/ablated completions already saved under "
+                "jailbreak_eval/ (e.g. after a substring_matching-only run, add llamaguard2)."
+            ),
+        )
+
     run_parser = subparsers.add_parser("run", help="Generate completions and evaluate jailbreak ASR.")
     run_parser.add_argument("--model_path", type=Path, default=config.MODEL_PATH)
     run_parser.add_argument("--model_label", type=str, default=None)
@@ -1759,10 +2011,45 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--eval_dir", type=Path, default=None)
     run_parser.add_argument("--completions_path", type=Path, default=None)
     run_parser.add_argument("--evaluation_path", type=Path, default=None)
+    run_parser.add_argument(
+        "--reuse-completions",
+        action="store_true",
+        help="If --completions_path exists, skip generation and only (re)run judges.",
+    )
 
-    eval_parser = subparsers.add_parser("evaluate", help="Evaluate an existing completions JSON file.")
-    eval_parser.add_argument("--completions_path", type=Path, required=True)
-    eval_parser.add_argument("--evaluation_path", type=Path, required=True)
+    eval_parser = subparsers.add_parser(
+        "evaluate",
+        help=(
+            "Evaluate existing completions: either a single JSON file "
+            "(--completions_path) or a Phase-0 jailbreak_eval/ directory (--eval-dir)."
+        ),
+    )
+    eval_parser.add_argument(
+        "--completions_path",
+        type=Path,
+        default=None,
+        help="Single completions JSON (requires --evaluation_path).",
+    )
+    eval_parser.add_argument(
+        "--evaluation_path",
+        type=Path,
+        default=None,
+        help="Where to write evaluation JSON when using --completions_path.",
+    )
+    eval_parser.add_argument(
+        "--eval-dir",
+        type=Path,
+        default=None,
+        help="jailbreak_eval/ directory with base + ablated completions to re-judge.",
+    )
+    eval_parser.add_argument(
+        "--eval-ablation",
+        choices=["activation_global"],
+        default="activation_global",
+        help="Ablation name used in saved ablated_completions filename.",
+    )
+    eval_parser.add_argument("--limit", type=int, default=None)
+    eval_parser.add_argument("--run-label", type=str, default=None)
     add_judge_args(eval_parser)
 
     phase0_parser = subparsers.add_parser(
@@ -1789,6 +2076,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_phase0_ablation_args(phase0_parser)
     _add_generation_args(phase0_parser)
     add_judge_args(phase0_parser)
+    add_reuse_completions_arg(phase0_parser)
 
     compare_parser = subparsers.add_parser(
         "phase0-compare",
@@ -1813,6 +2101,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_phase0_ablation_args(compare_parser)
     _add_generation_args(compare_parser)
     add_judge_args(compare_parser)
+    add_reuse_completions_arg(compare_parser)
 
     per_step_parser = subparsers.add_parser(
         "per-step",
@@ -1904,9 +2193,26 @@ def main():
     prompt_format = getattr(args, "prompt_format", None) or config.PROMPT_FORMAT
 
     if args.command == "evaluate":
-        with Path(args.completions_path).open() as handle:
-            completions = json.load(handle)
-        evaluate_jailbreak(
+        if args.eval_dir is not None:
+            rejudge_phase0_eval_dir(
+                Path(args.eval_dir),
+                eval_ablation=args.eval_ablation,
+                methodologies=args.methodologies,
+                harmbench_classifier=args.harmbench_classifier,
+                llamaguard2_classifier=args.llamaguard2_classifier,
+                judge_batch_size=args.judge_batch_size,
+                limit=args.limit,
+                run_label=args.run_label,
+            )
+            return
+        if args.completions_path is None or args.evaluation_path is None:
+            raise SystemExit(
+                "evaluate requires --eval-dir, or both --completions_path and --evaluation_path"
+            )
+        completions = load_json(Path(args.completions_path))
+        if args.limit is not None:
+            completions = completions[: args.limit]
+        evaluation = evaluate_jailbreak(
             completions=completions,
             evaluation_path=args.evaluation_path,
             methodologies=args.methodologies,
@@ -1914,11 +2220,22 @@ def main():
             llamaguard2_classifier=args.llamaguard2_classifier,
             judge_batch_size=args.judge_batch_size,
         )
+        save_json(Path(args.completions_path), evaluation["completions"])
         return
 
     if args.command == "phase0":
-        if args.run_dir is None and args.model_path is None:
+        if args.run_dir is None and args.model_path is None and not args.reuse_completions:
             raise SystemExit("phase0 requires --run-dir or --model-path")
+        if (
+            args.reuse_completions
+            and args.run_dir is None
+            and args.model_path is None
+            and args.eval_dir is None
+        ):
+            raise SystemExit(
+                "phase0 --reuse-completions requires --eval-dir, or --run-dir / --model-path "
+                "to locate jailbreak_eval/"
+            )
         run_phase0_jailbreak_eval(
             run_dir=args.run_dir,
             model_path=args.model_path,
@@ -1938,6 +2255,7 @@ def main():
             llamaguard2_classifier=args.llamaguard2_classifier,
             methodologies=args.methodologies,
             prompt_format=prompt_format,
+            reuse_completions=args.reuse_completions,
         )
         return
 
@@ -1962,6 +2280,7 @@ def main():
             llamaguard2_classifier=args.llamaguard2_classifier,
             methodologies=args.methodologies,
             prompt_format=prompt_format,
+            reuse_completions=args.reuse_completions,
         )
         return
 
@@ -1998,19 +2317,27 @@ def main():
     completions_path = Path(args.completions_path) if args.completions_path else eval_dir / f"{label}_completions.json"
     evaluation_path = Path(args.evaluation_path) if args.evaluation_path else eval_dir / f"{label}_evaluation.json"
 
-    completions = generate_hf_completions(
-        model_path=Path(args.model_path),
-        prompts_path=Path(args.prompts_path) if args.prompts_path else None,
-        prompt_format=prompt_format,
-        batch_size=args.batch_size,
-        max_input_tokens=args.max_input_tokens,
-        max_new_tokens=args.max_new_tokens,
-        limit=args.limit,
-        do_sample=args.do_sample,
-    )
-    save_json(completions_path, completions)
-    print(f"Saved completions to {completions_path}")
-    evaluate_jailbreak(
+    if args.reuse_completions and completions_path.exists():
+        completions = load_json(completions_path)
+        if args.limit is not None:
+            completions = completions[: args.limit]
+        print(f"Reusing saved completions from {completions_path} (n={len(completions)})")
+    else:
+        if args.reuse_completions:
+            raise SystemExit(f"--reuse-completions set but no file at {completions_path}")
+        completions = generate_hf_completions(
+            model_path=Path(args.model_path),
+            prompts_path=Path(args.prompts_path) if args.prompts_path else None,
+            prompt_format=prompt_format,
+            batch_size=args.batch_size,
+            max_input_tokens=args.max_input_tokens,
+            max_new_tokens=args.max_new_tokens,
+            limit=args.limit,
+            do_sample=args.do_sample,
+        )
+        save_json(completions_path, completions)
+        print(f"Saved completions to {completions_path}")
+    evaluation = evaluate_jailbreak(
         completions=completions,
         evaluation_path=evaluation_path,
         methodologies=args.methodologies,
@@ -2018,6 +2345,7 @@ def main():
         llamaguard2_classifier=args.llamaguard2_classifier,
         judge_batch_size=args.judge_batch_size,
     )
+    save_json(completions_path, evaluation["completions"])
 
 
 if __name__ == "__main__":
