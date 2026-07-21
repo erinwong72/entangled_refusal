@@ -15,7 +15,7 @@ if [ "$PARALLEL" == "true" ]; then
     --per-device-batch-size 1 \
     --grad-accum-steps 16 \
     --max-seq-length 256 \
-    # --consistency-weight 1.0 \
+    # --consistency-weight 1.0 \ # comment for control run
     --consistency-topk 64 \
     --directions-dir ../../outputs/geometry_audit/pre_sft_base_no_ft/residual_directions \
     --max-directions 20 \
