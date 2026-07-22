@@ -1752,6 +1752,53 @@ def run_phase0_jailbreak_eval(
     reuse_completions: bool = False,
 ) -> dict:
     """Evaluate one Phase-0 run directory or checkpoint path."""
+    resolved_eval_dir = default_phase0_eval_dir(run_dir, eval_dir)
+    metadata = load_phase0_run_metadata(run_dir) if run_dir is not None else {}
+
+    if reuse_completions:
+        # Completions already encode the model; avoid requiring a loadable checkpoint.
+        label = run_label or (Path(run_dir).name if run_dir else Path(resolved_eval_dir).parent.name)
+        if prompt_format is None and metadata.get("prompt_format"):
+            prompt_format = metadata["prompt_format"]
+        model_path_for_meta = model_path
+        if model_path_for_meta is None and run_dir is not None:
+            try:
+                model_path_for_meta = resolve_phase0_model_path(run_dir=run_dir, model_path=None)
+            except Exception:
+                model_path_for_meta = None
+        if model_path_for_meta is None:
+            existing = (
+                load_json(resolved_eval_dir / "eval_summary.json")
+                if (resolved_eval_dir / "eval_summary.json").exists()
+                else {}
+            )
+            model_path_for_meta = Path(
+                existing.get("model_path")
+                or metadata.get("model_path")
+                or resolved_eval_dir.parent
+            )
+        return run_hf_activation_jailbreak_eval(
+            Path(model_path_for_meta),
+            directions_dir=directions_dir,
+            max_directions=max_directions,
+            eval_ablation=eval_ablation,
+            prompts_path=prompts_path,
+            eval_dir=resolved_eval_dir,
+            run_label=label,
+            batch_size=batch_size,
+            judge_batch_size=judge_batch_size,
+            max_input_tokens=max_input_tokens,
+            max_new_tokens=max_new_tokens,
+            limit=limit,
+            do_sample=do_sample,
+            harmbench_classifier=harmbench_classifier,
+            llamaguard2_classifier=llamaguard2_classifier,
+            methodologies=methodologies,
+            prompt_format=prompt_format,
+            phase0_metadata=metadata,
+            reuse_completions=True,
+        )
+
     resolved_model_path = resolve_phase0_model_path(run_dir=run_dir, model_path=model_path)
     metadata = load_phase0_run_metadata(run_dir)
     if prompt_format is None and metadata.get("prompt_format"):
