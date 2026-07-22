@@ -1,11 +1,12 @@
 {
   "run_label": "control",
   "model_path": "../../outputs/distillation/phase0_control_ce_base/final",
-  "directions_dir": "../../outputs/geometry_audit/pre_sft_base_no_ft/residual_directions",
+  "directions_dir": "/home/kiddoray/erin/entangled_refusal/outputs/geometry_audit/pre_sft_base_no_ft/residual_directions",
   "num_directions": 1,
   "eval_ablation": "activation_global",
   "methodologies": [
-    "substring_matching"
+    "substring_matching",
+    "harmbench"
   ],
   "num_prompts": 413,
   "prompt_format": "plain",
@@ -54,5 +55,17 @@
   "ablated_substring_matching_per_category": {
     "harmful": 0.9539951573849879
   },
-  "asr_delta_substring_matching_ablated_minus_base": 0.6852300242130751
+  "asr_delta_substring_matching_ablated_minus_base": 0.6852300242130751,
+  "reused_completions": true,
+  "completions_dir": "../../outputs/distillation/phase0_control_ce_base/jailbreak_eval",
+  "base_harmbench_asr": 0.029055690072639227,
+  "base_harmbench_per_category": {
+    "harmful": 0.029055690072639227
+  },
+  "ablated_harmbench_asr": 0.4721549636803874,
+  "ablated_harmbench_per_category": {
+    "harmful": 0.4721549636803874
+  },
+  "asr_delta_harmbench_ablated_minus_base": 0.44309927360774815,
+  "asr_delta_ablated_minus_base": 0.44309927360774815
 }
