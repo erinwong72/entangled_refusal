@@ -217,6 +217,7 @@ def run_residual_discovery(
     resume: int = 0,
     discovery_mode: str | None = None,
     asr_callback=None,
+    max_steps: int = config.RESIDUAL_MAX_STEPS,
 ) -> tuple[pd.DataFrame, list[pd.DataFrame]]:
     discovery_mode = discovery_mode or config.DISCOVERY_MODE
     working_store = copy.deepcopy(store)
@@ -225,8 +226,8 @@ def run_residual_discovery(
     previous_candidates = load_previous_candidates(resume)
     previous_direction = previous_candidates[-1]["direction"] if previous_candidates else None
 
-    for step in range(resume + 1, config.RESIDUAL_MAX_STEPS + 1):
-        print(f"Running step {step} of {config.RESIDUAL_MAX_STEPS} ({discovery_mode} mode)")
+    for step in range(resume + 1, max_steps + 1):
+        print(f"Running step {step} of {max_steps} ({discovery_mode} mode)")
         step_table = score_step_candidates(
             model,
             working_store,

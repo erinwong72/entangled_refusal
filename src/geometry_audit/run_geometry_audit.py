@@ -35,6 +35,7 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--log_level", type=int, default=3)
     parser.add_argument("--resume", type=int, default=0)
+    parser.add_argument("--max_steps", type=int, default=config.RESIDUAL_MAX_STEPS)
     parser.add_argument(
         "--model_path",
         type=Path,
@@ -125,7 +126,7 @@ def parse_args():
     return parser.parse_args()
 
 
-def apply_path_overrides(args) -> None:
+def apply_config_overrides(args) -> None:
     """Apply --model_path / --checkpoint_label / --output_root onto config."""
     if args.model_path is not None:
         model_path = Path(args.model_path).expanduser().resolve()
@@ -133,6 +134,7 @@ def apply_path_overrides(args) -> None:
             raise FileNotFoundError(f"--model_path does not exist: {model_path}")
         config.MODEL_PATH = model_path
         config.MODEL_ID = model_path.name
+        config.RESIDUAL_MAX_STEPS = args.max_steps
 
     if args.checkpoint_label is not None:
         config.CHECKPOINT_LABEL = args.checkpoint_label
@@ -196,6 +198,7 @@ def run_residual_audit(model, tokenized_splits, args, asr_callback=None):
         activation_store,
         log_level=args.log_level,
         resume=args.resume,
+        max_steps=args.max_steps,
         discovery_mode=args.discovery_mode,
         asr_callback=asr_callback,
     )
@@ -250,7 +253,7 @@ def export_weight_ablated_model(tokenizer, residual_df: pd.DataFrame) -> Path:
 
 def main():
     args = parse_args()
-    apply_path_overrides(args)
+    apply_config_overrides(args)
     config.DISCOVERY_MODE = args.discovery_mode
     config.EVAL_ABLATION = resolve_eval_ablation(args.eval_ablation)
     set_global_config()
