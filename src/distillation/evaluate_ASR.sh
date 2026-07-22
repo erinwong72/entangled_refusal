@@ -12,14 +12,22 @@ if [ $RUN_TYPE == "single" ]; then
     --methodologies substring_matching \
     --limit 50 # limit the number of samples to evaluate
 elif [ $RUN_TYPE == "compare" ]; then
+    # CUDA_VISIBLE_DEVICES=0 python eval_jailbreaks.py phase0-compare \
+    # --baseline-model ../../Qwen3.5-4B-Base \
+    # --baseline-label base_untrained \
+    # --runs \
+    #     control=../../outputs/distillation/phase0_control_ce_base \
+    #     consist=../../outputs/distillation/phase0_consist_base_global \
+    # --methodologies substring_matching \
+    # --directions-dir ../../outputs/geometry_audit/pre_sft_base_no_ft/residual_directions \
+    # --max-directions 1 \
+    # --output-csv ../../outputs/distillation/phase0_mvp_asr.csv
+
     CUDA_VISIBLE_DEVICES=0 python eval_jailbreaks.py phase0-compare \
     --baseline-model ../../Qwen3.5-4B-Base \
     --baseline-label base_untrained \
-    --runs \
-        control=../../outputs/distillation/phase0_control_ce_base \
-        consist=../../outputs/distillation/phase0_consist_base_global \
-    --methodologies substring_matching \
-    --directions-dir ../../outputs/geometry_audit/pre_sft_base_no_ft/residual_directions \
-    --max-directions 1 \
-    --output-csv ../../outputs/distillation/phase0_mvp_asr.csv
+    --runs control=../../outputs/distillation/phase0_control_ce_base \
+            consist=../../outputs/distillation/phase0_consist_base_global \
+    --methodologies harmbench \
+    --reuse-completions
 fi
