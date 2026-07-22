@@ -21,8 +21,9 @@ def run_activation_cache(model, token_bundle: dict, split_name: str, label: str,
     for batch_idx in tqdm(range(num_batches), desc=f"cache:{split_name}:{label}"):
         start = batch_idx * config.BATCH_SIZE
         end = min(input_ids.shape[0], start + config.BATCH_SIZE)
-        batch_tokens = input_ids[start:end]
+        batch_tokens = tokens_to_model_device(input_ids[start:end], model)
         # transformerlens allows us to log internal activations each batch
+        # device="cpu" stores the *cache* on CPU; inputs must still match the model.
         _, cache = model.run_with_cache(
             batch_tokens,
             names_filter=lambda hook_name: any(name in hook_name for name in config.ACTIVATION_LAYERS),
@@ -615,7 +616,7 @@ def get_readout_intervention_vector(
     fwd_hooks: list,
 ) -> torch.Tensor:
     _, cache = model.run_with_cache(
-        token_bundle["input_ids"],
+        tokens_to_model_device(token_bundle["input_ids"], model),
         names_filter=lambda hook_name: hook_name == get_act_name(read_act, read_layer),
         fwd_hooks=fwd_hooks,
         device="cpu",
@@ -648,7 +649,7 @@ def get_pooled_layer_intervention_vector(
     """Live intervention readout: discovered layer × all tokens × pooled resid hooks."""
     hook_names = {get_act_name(act_name, read_layer) for act_name in act_names}
     _, cache = model.run_with_cache(
-        token_bundle["input_ids"],
+        tokens_to_model_device(token_bundle["input_ids"], model),
         names_filter=lambda hook_name: hook_name in hook_names,
         fwd_hooks=fwd_hooks,
         device="cpu",
@@ -850,7 +851,7 @@ def get_local_intervention_vector(
 ) -> torch.Tensor:
     """Collect pooled intervened activations across one layer at a relative token position."""
     _, cache = model.run_with_cache(
-        token_bundle["input_ids"],
+        tokens_to_model_device(token_bundle["input_ids"], model),
         names_filter=lambda hook_name: any(
             hook_name == get_act_name(act_name, source_layer) for act_name in source_acts
         ),

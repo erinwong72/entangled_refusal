@@ -27,6 +27,26 @@ import logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+
+def get_model_device(model) -> torch.device:
+    """Device for model inputs (embedding / first parameter)."""
+    if hasattr(model, "cfg") and getattr(model.cfg, "device", None) is not None:
+        return torch.device(model.cfg.device)
+    try:
+        return next(model.parameters()).device
+    except StopIteration:
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def tokens_to_model_device(tokens: torch.Tensor, model) -> torch.Tensor:
+    """Move token ids onto the model device for embedding lookup.
+
+    Token bundles are kept on CPU for caching; with ``device_map='auto'`` the
+    embedding lives on CUDA, so ``run_with_cache`` needs CUDA indices.
+    """
+    return tokens.to(device=get_model_device(model), non_blocking=True)
+
+
 def log_df(df: pd.DataFrame, cols=None, n=5, title=None):
     if title:
         logger.info(title)

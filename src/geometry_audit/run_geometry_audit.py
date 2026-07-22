@@ -134,7 +134,9 @@ def apply_config_overrides(args) -> None:
             raise FileNotFoundError(f"--model_path does not exist: {model_path}")
         config.MODEL_PATH = model_path
         config.MODEL_ID = model_path.name
-        config.RESIDUAL_MAX_STEPS = args.max_steps
+
+    if args.max_steps is not None:
+        config.RESIDUAL_MAX_STEPS = int(args.max_steps)
 
     if args.checkpoint_label is not None:
         config.CHECKPOINT_LABEL = args.checkpoint_label
@@ -147,6 +149,7 @@ def apply_config_overrides(args) -> None:
     print(f"MODEL_PATH={config.MODEL_PATH}")
     print(f"CHECKPOINT_LABEL={config.CHECKPOINT_LABEL}")
     print(f"OUTPUT_ROOT={config.OUTPUT_ROOT}")
+    print(f"RESIDUAL_MAX_STEPS={config.RESIDUAL_MAX_STEPS}")
 
 
 def set_global_config():

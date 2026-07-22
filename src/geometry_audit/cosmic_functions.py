@@ -214,7 +214,7 @@ def collect_pooled_readout_vector(
 
     for start in range(0, n_examples, batch_size):
         end = min(n_examples, start + batch_size)
-        batch_ids = input_ids[start:end]
+        batch_ids = tokens_to_model_device(input_ids[start:end], model)
         _, cache = model.run_with_cache(
             batch_ids,
             names_filter=names_filter,
