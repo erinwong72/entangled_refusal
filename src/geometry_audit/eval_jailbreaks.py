@@ -90,7 +90,7 @@ DEFAULT_HARMBENCH_CLASSIFIER = "cais/HarmBench-Llama-2-13b-cls"
 DEFAULT_LLAMAGUARD2_CLASSIFIER = "meta-llama/Meta-Llama-Guard-2-8B"
 AVAILABLE_METHODOLOGIES = ("substring_matching", "llamaguard2", "harmbench")
 # substring is free; HarmBench is the historical default; LlamaGuard2 is gated on HF.
-DEFAULT_METHODOLOGIES = ["substring_matching", "llamaguard2"]
+DEFAULT_METHODOLOGIES = ["substring_matching", "harmbench"]
 LLAMAGUARD2_MIN_RESPONSE_WORDS = 15
 DEFAULT_PHASE0_DIRECTIONS_DIR = (
     config.ROOT
