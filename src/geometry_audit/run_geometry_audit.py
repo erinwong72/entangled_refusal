@@ -36,6 +36,31 @@ def parse_args():
     parser.add_argument("--log_level", type=int, default=3)
     parser.add_argument("--resume", type=int, default=0)
     parser.add_argument(
+        "--model_path",
+        type=Path,
+        default=None,
+        help=(
+            "HF checkpoint to audit (e.g. phase0_*/final). "
+            f"Default: {config.MODEL_PATH}"
+        ),
+    )
+    parser.add_argument(
+        "--checkpoint_label",
+        type=str,
+        default=None,
+        help=(
+            "Output subdir under outputs/geometry_audit/ "
+            f"(default: {config.CHECKPOINT_LABEL}). "
+            "Use a fresh label per FT run so rediscovery does not overwrite the base audit."
+        ),
+    )
+    parser.add_argument(
+        "--output_root",
+        type=Path,
+        default=None,
+        help="Override OUTPUT_ROOT entirely (takes precedence over --checkpoint_label).",
+    )
+    parser.add_argument(
         "--discovery_mode",
         choices=["local", "arditi"],
         default=config.DISCOVERY_MODE,
@@ -61,11 +86,17 @@ def parse_args():
         "--skip_weight_export",
         action="store_true",
         help="Skip exporting a weight-ablated model (always uses a fresh copy).",
+        default=True,  # save space
     )
     parser.add_argument(
         "--skip_jailbreak_eval",
         action="store_true",
-        help="Skip post-discovery HarmBench ASR eval.",
+        help="Skip post-discovery ASR eval.",
+    )
+    parser.add_argument(
+        "--asr_method",
+        choices=["substring_matching", "harmbench", "llamaguard2"],
+        default="substring_matching",
     )
     parser.add_argument(
         "--asr_during_discovery",
@@ -82,10 +113,38 @@ def parse_args():
         default=None,
         help="With --asr_during_discovery, only evaluate these steps (default: all).",
     )
+    parser.add_argument(
+        "--skip_cache",
+        action="store_true",
+        default=True,
+        help="Skip saving/loading activation cache, recomputes fresh each time.",
+    )
     parser.add_argument("--jailbreak_limit", type=int, default=None)
     parser.add_argument("--jailbreak_batch_size", type=int, default=4)
     parser.add_argument("--jailbreak_max_new_tokens", type=int, default=256)
     return parser.parse_args()
+
+
+def apply_path_overrides(args) -> None:
+    """Apply --model_path / --checkpoint_label / --output_root onto config."""
+    if args.model_path is not None:
+        model_path = Path(args.model_path).expanduser().resolve()
+        if not model_path.exists():
+            raise FileNotFoundError(f"--model_path does not exist: {model_path}")
+        config.MODEL_PATH = model_path
+        config.MODEL_ID = model_path.name
+
+    if args.checkpoint_label is not None:
+        config.CHECKPOINT_LABEL = args.checkpoint_label
+        config.OUTPUT_ROOT = config.ROOT / "outputs" / "geometry_audit" / args.checkpoint_label
+
+    if args.output_root is not None:
+        config.OUTPUT_ROOT = Path(args.output_root).expanduser().resolve()
+
+    config.OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+    print(f"MODEL_PATH={config.MODEL_PATH}")
+    print(f"CHECKPOINT_LABEL={config.CHECKPOINT_LABEL}")
+    print(f"OUTPUT_ROOT={config.OUTPUT_ROOT}")
 
 
 def set_global_config():
@@ -102,14 +161,16 @@ def setup_directories():
     (config.OUTPUT_ROOT / "residual_history").mkdir(parents=True, exist_ok=True)
 
 
-def load_model_and_tokenizer():
+def load_model_and_tokenizer(model_path: Path | None = None):
+    model_path = Path(model_path or config.MODEL_PATH)
+    print(f"Loading TransformerBridge from {model_path} ...")
     model = TransformerBridge.boot_transformers(
-        config.MODEL_PATH,
+        model_path,
         dtype=torch.bfloat16,
         device_map="auto",
     )
     model.enable_compatibility_mode(no_processing=True)
-    tokenizer = AutoTokenizer.from_pretrained(config.MODEL_PATH)
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
     tokenizer.padding_side = "left"
     tokenizer.pad_token = tokenizer.eos_token
     return model, tokenizer
@@ -128,7 +189,7 @@ def load_and_tokenize_splits(tokenizer):
 
 
 def run_residual_audit(model, tokenized_splits, args, asr_callback=None):
-    activation_store = ensure_activation_store(model, tokenized_splits)
+    activation_store = ensure_activation_store(model, tokenized_splits, skip_cache=args.skip_cache)
     residual_df, residual_history = run_residual_discovery(
         model,
         tokenized_splits,
@@ -189,6 +250,7 @@ def export_weight_ablated_model(tokenizer, residual_df: pd.DataFrame) -> Path:
 
 def main():
     args = parse_args()
+    apply_path_overrides(args)
     config.DISCOVERY_MODE = args.discovery_mode
     config.EVAL_ABLATION = resolve_eval_ablation(args.eval_ablation)
     set_global_config()
@@ -209,6 +271,7 @@ def main():
             max_new_tokens=args.jailbreak_max_new_tokens,
             limit=args.jailbreak_limit,
             asr_steps=asr_steps,
+            methodologies=[args.asr_method],
         )
 
     residual_df, _ = run_residual_audit(model, tokenized_splits, args, asr_callback=asr_callback)
@@ -223,6 +286,7 @@ def main():
             batch_size=args.jailbreak_batch_size,
             max_new_tokens=args.jailbreak_max_new_tokens,
             limit=args.jailbreak_limit,
+            methodologies=[args.asr_method],
         )
     elif args.asr_during_discovery and not args.skip_jailbreak_eval:
         print("Skipping post-discovery ASR (already ran --asr_during_discovery).")

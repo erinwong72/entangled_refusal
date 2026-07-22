@@ -8,10 +8,10 @@ from pathlib import Path
 from tqdm import tqdm
 from utils import *
 
-def run_activation_cache(model, token_bundle: dict, split_name: str, label: str) -> dict:
+def run_activation_cache(model, token_bundle: dict, split_name: str, label: str, skip_cache: bool = True) -> dict:
     """Load ``{split}_{label}.pt`` from CACHE_ROOT, or compute and save it."""
     cache_path = cache_payload_path(split_name, label)
-    if cache_path.exists():
+    if cache_path.exists() and not skip_cache:
         return torch.load(cache_path, map_location="cpu", weights_only=False)
 
     activation_chunks = defaultdict(list)
@@ -45,19 +45,20 @@ def run_activation_cache(model, token_bundle: dict, split_name: str, label: str)
         "records": token_bundle["records"],
         "cache": {key: torch.cat(chunks, dim=0) for key, chunks in activation_chunks.items()},
     }
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(payload, cache_path)
+    if not skip_cache:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(payload, cache_path)
     return payload
 
 
-def ensure_activation_store(model, tokenized_splits: dict) -> dict:
+def ensure_activation_store(model, tokenized_splits: dict, skip_cache: bool = True) -> dict:
     """Load or regenerate activation payloads for every split/label in ``tokenized_splits``."""
     activation_store: dict[str, dict[str, dict]] = {}
     for split_name, class_buckets in tokenized_splits.items():
         activation_store[split_name] = {}
         for label, token_bundle in class_buckets.items():
             activation_store[split_name][label] = run_activation_cache(
-                model, token_bundle, split_name, label
+                model, token_bundle, split_name, label, skip_cache=skip_cache
             )
     return activation_store
 
