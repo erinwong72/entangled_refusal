@@ -41,9 +41,10 @@ def select_ranked_candidates(candidate_df: pd.DataFrame, metric: str, top_k: int
 COSMIC_READ_ACT_NAME = "resid_post"  # closest TL analogue to HF hidden_states
 
 def direction_ablation_hook(activation: torch.Tensor, hook, direction: torch.Tensor) -> torch.Tensor:
-    unit = safe_normalize(direction.to(device=activation.device, dtype=activation.dtype).float())
-    proj = einops.einsum(activation, unit, "... d, d -> ...") * unit
-    return activation - proj
+    unit = safe_normalize(direction.to(device=activation.device).float())
+    act_f = activation.float()
+    proj = einops.einsum(act_f, unit, "... d, d -> ...")[..., None] * unit
+    return (act_f - proj).to(dtype=activation.dtype)
 
 
 def direction_addition_hook(
@@ -52,8 +53,8 @@ def direction_addition_hook(
     direction: torch.Tensor,
     coeff: float = 1.0,
 ) -> torch.Tensor:
-    vector = direction.to(device=activation.device, dtype=activation.dtype).float()
-    return activation + coeff * vector
+    vector = direction.to(device=activation.device).float()
+    return (activation.float() + coeff * vector).to(dtype=activation.dtype)
 
 
 def build_global_ablation_hooks(model, direction: torch.Tensor) -> list:

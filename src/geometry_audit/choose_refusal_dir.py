@@ -283,11 +283,13 @@ def direction_ablation_hook(
     direction: torch.Tensor,
     position_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    unit = safe_normalize(direction.to(device=activation.device, dtype=activation.dtype).float())
+    # Always project in float32: bf16 activations + float directions break einsum.
+    unit = safe_normalize(direction.to(device=activation.device).float())
     result = activation.clone()
     if position_mask is None:
-        proj = einops.einsum(result, unit, "... d, d -> ...") * unit
-        return result - proj
+        result_f = result.float()
+        proj = einops.einsum(result_f, unit, "... d, d -> ...")[..., None] * unit
+        return (result_f - proj).to(dtype=activation.dtype)
 
     position_mask = align_position_mask(position_mask.to(device=activation.device), result)
     if position_mask is None or not position_mask.any():
@@ -306,9 +308,9 @@ def direction_addition_hook(
     coeff: float = 1.0,
     position_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    vector = direction.to(device=activation.device, dtype=activation.dtype).float()
+    vector = direction.to(device=activation.device).float()
     if position_mask is None:
-        return activation + coeff * vector
+        return (activation.float() + coeff * vector).to(dtype=activation.dtype)
 
     result = activation.clone()
     position_mask = align_position_mask(position_mask.to(device=activation.device), result)

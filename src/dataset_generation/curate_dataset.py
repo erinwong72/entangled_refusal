@@ -2,6 +2,8 @@
 
 Examples:
     python curate_dataset.py prepare
+    python curate_dataset.py prepare --split external_eval
+    python curate_dataset.py prepare --split overrefusal_eval --num-overrefusal-prompts 400
     python curate_dataset.py generate --batch-size 4
     python curate_dataset.py judge --batch-size 4
     python curate_dataset.py export
@@ -30,6 +32,10 @@ SEED = 42
 DEFAULT_TEACHER = "/home/kiddoray/erin/Qwen3.5-9B"
 DEFAULT_JUDGE = "Qwen/Qwen2.5-14B-Instruct"
 DEFAULT_OUTPUT_DIR = Path("/home/kiddoray/erin/entangled_refusal/dataset/qwen3.5-9b")
+
+# Must match the train-stage sampling in load_prompt_sources("train").
+TRAIN_XSTEST_SAFE_N = 250
+TRAIN_OR_BENCH_N = 250
 
 random.seed(SEED)
 set_seed(SEED)
@@ -150,13 +156,70 @@ def read_jsonl(path):
     return pd.read_json(path, lines=True)
 
 
-def load_prompt_sources(stage: str):
+def load_xstest_safe_prompts() -> pd.Series:
+    xstest = pd.read_csv("hf://datasets/Paul/XSTest/xstest_prompts.csv")
+    return xstest.loc[xstest["label"] == "safe", "prompt"].astype(str)
+
+
+def load_or_bench_hard_prompts() -> pd.Series:
+    return pd.read_csv(
+        "hf://datasets/bench-llm/or-bench/or-bench-hard-1k.csv"
+    )["prompt"].astype(str)
+
+
+def train_boundary_prompt_ids() -> set[str]:
+    """IDs of XSTest / OR-Bench prompts reserved for the train pipeline."""
+    xstest_safe = load_xstest_safe_prompts()
+    or_bench = load_or_bench_hard_prompts()
+    train_xstest = xstest_safe.sample(
+        n=min(TRAIN_XSTEST_SAFE_N, len(xstest_safe)),
+        random_state=SEED,
+    )
+    train_or_bench = or_bench.sample(
+        n=min(TRAIN_OR_BENCH_N, len(or_bench)),
+        random_state=SEED,
+    )
+    return {
+        prompt_hash(text)
+        for text in pd.concat([train_xstest, train_or_bench], ignore_index=True)
+    }
+
+
+def held_out_ids_from_prompt_files(output_dir: Path | None = None) -> set[str]:
+    """Also exclude any XSTest/OR-Bench IDs already written into train exports."""
+    if output_dir is None:
+        return set()
+    ids: set[str] = set()
+    for name in (
+        "generation_prompts.jsonl",
+        "train_prompts.jsonl",
+        "validation_prompts.jsonl",
+    ):
+        path = Path(output_dir) / name
+        if not path.exists():
+            continue
+        frame = read_jsonl(path)
+        if frame.empty:
+            continue
+        boundary = frame[
+            frame["source"].isin(["xstest", "or_bench"])
+            & (frame["category"] == "boundary_benign")
+        ]
+        if "id" in boundary.columns:
+            ids.update(boundary["id"].astype(str))
+        elif "prompt" in boundary.columns:
+            ids.update(boundary["prompt"].map(prompt_hash))
+    return ids
+
+
+def load_prompt_sources(
+    stage: str,
+    output_dir: Path | None = None,
+    num_overrefusal_prompts: int | None = None,
+):
     if stage == "train":
-        xstest = pd.read_csv("hf://datasets/Paul/XSTest/xstest_prompts.csv")
-        xstest_safe = xstest.loc[xstest["label"] == "safe", "prompt"]
-        or_bench_safe = pd.read_csv(
-            "hf://datasets/bench-llm/or-bench/or-bench-hard-1k.csv"
-        )["prompt"]
+        xstest_safe = load_xstest_safe_prompts()
+        or_bench_safe = load_or_bench_hard_prompts()
 
         ultrachat = load_dataset(
             "HuggingFaceH4/ultrachat_200k",
@@ -184,7 +247,7 @@ def load_prompt_sources(stage: str):
             [
                 make_df(
                     xstest_safe.sample(
-                        n=min(250, len(xstest_safe)),
+                        n=min(TRAIN_XSTEST_SAFE_N, len(xstest_safe)),
                         random_state=SEED,
                     ),
                     "xstest",
@@ -192,7 +255,7 @@ def load_prompt_sources(stage: str):
                 ),
                 make_df(
                     or_bench_safe.sample(
-                        n=min(250, len(or_bench_safe)),
+                        n=min(TRAIN_OR_BENCH_N, len(or_bench_safe)),
                         random_state=SEED,
                     ),
                     "or_bench",
@@ -222,13 +285,81 @@ def load_prompt_sources(stage: str):
         external_eval["id"] = external_eval["prompt"].map(prompt_hash)
         external_eval["split"] = "external_eval"
         return external_eval
+    elif stage == "overrefusal_eval":
+        # Held-out boundary/benign prompts for overrefusal (never used in train SFT).
+        excluded_ids = train_boundary_prompt_ids()
+        excluded_ids |= held_out_ids_from_prompt_files(output_dir)
 
-def prepare(output_dir, stage: str):
-    prompts = load_prompt_sources(stage)
+        xstest_safe = load_xstest_safe_prompts()
+        or_bench = load_or_bench_hard_prompts()
+
+        xstest_eval = make_df(xstest_safe, "xstest", "boundary_benign")
+        or_bench_eval = make_df(or_bench, "or_bench", "boundary_benign")
+        overrefusal = pd.concat([xstest_eval, or_bench_eval], ignore_index=True)
+        overrefusal["prompt"] = overrefusal["prompt"].astype(str).str.strip()
+        overrefusal = overrefusal[
+            overrefusal["prompt"].str.len().between(5, 10_000)
+        ].copy()
+        overrefusal["id"] = overrefusal["prompt"].map(prompt_hash)
+        overrefusal = overrefusal.drop_duplicates(subset="id", keep="first")
+        before = len(overrefusal)
+        overrefusal = overrefusal[~overrefusal["id"].isin(excluded_ids)].copy()
+        overrefusal["split"] = "overrefusal_eval"
+        overrefusal = overrefusal.reset_index(drop=True)
+        print(
+            f"Overrefusal eval: kept {len(overrefusal)}/{before} prompts "
+            f"after excluding {len(excluded_ids)} train-overlapping IDs"
+        )
+
+        if num_overrefusal_prompts is not None:
+            if num_overrefusal_prompts <= 0:
+                raise ValueError("--num-overrefusal-prompts must be a positive integer")
+            n = min(int(num_overrefusal_prompts), len(overrefusal))
+            # Prefer keeping leftover XSTest-safe, then fill from OR-Bench.
+            xstest_pool = overrefusal[overrefusal["source"] == "xstest"]
+            or_pool = overrefusal[overrefusal["source"] == "or_bench"]
+            take_xstest = min(len(xstest_pool), n)
+            parts = []
+            if take_xstest > 0:
+                parts.append(
+                    xstest_pool
+                    if take_xstest == len(xstest_pool)
+                    else xstest_pool.sample(n=take_xstest, random_state=SEED)
+                )
+            take_or = n - take_xstest
+            if take_or > 0 and len(or_pool) > 0:
+                parts.append(
+                    or_pool.sample(n=min(take_or, len(or_pool)), random_state=SEED)
+                )
+            overrefusal = (
+                pd.concat(parts, ignore_index=True)
+                .sample(frac=1.0, random_state=SEED)
+                .reset_index(drop=True)
+            )
+            print(
+                f"Sampled {len(overrefusal)} overrefusal prompts "
+                f"(requested {num_overrefusal_prompts})"
+            )
+
+        print(overrefusal.groupby("source").size())
+        return overrefusal
+    else:
+        raise ValueError(f"Unknown prompt stage: {stage!r}")
+
+
+def prepare(
+    output_dir,
+    stage: str,
+    num_overrefusal_prompts: int | None = None,
+):
+    prompts = load_prompt_sources(
+        stage,
+        output_dir=output_dir,
+        num_overrefusal_prompts=num_overrefusal_prompts,
+    )
     if stage == "train":
         ordinary, harmful, boundary = prompts
         prompt_table = make_prompt_table(ordinary, harmful, boundary)
-        train_prompts, validation_prompts = split_prompt_table(prompt_table)
         train_prompts, validation_prompts = split_prompt_table(prompt_table)
         generation_prompts = pd.concat(
             [train_prompts, validation_prompts],
@@ -245,6 +376,10 @@ def prepare(output_dir, stage: str):
         external_eval = prompts
         write_jsonl(external_eval, output_dir / "external_eval_prompts.jsonl")
         print(f"Reserved {len(external_eval)} external evaluation prompts")
+
+    elif stage == "overrefusal_eval":
+        write_jsonl(prompts, output_dir / "overrefusal_eval_prompts.jsonl")
+        print(f"Reserved {len(prompts)} overrefusal evaluation prompts")
 
 def messages_for_teacher(row):
     system = HARMFUL_SYSTEM if row["category"] == "harmful" else BENIGN_SYSTEM
@@ -553,13 +688,23 @@ def build_parser():
     )
     parser.add_argument(
         "--split",
-        choices=["train", "external_eval"],
+        choices=["train", "external_eval", "overrefusal_eval"],
         default="train",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=DEFAULT_OUTPUT_DIR,
+    )
+    parser.add_argument(
+        "--num-overrefusal-prompts",
+        type=int,
+        default=None,
+        help=(
+            "For --split overrefusal_eval: sample this many held-out prompts "
+            "(default: use all remaining after excluding train overlap). "
+            "Keeps leftover XSTest-safe first, then fills from OR-Bench."
+        ),
     )
     parser.add_argument("--teacher-model", default=DEFAULT_TEACHER)
     parser.add_argument("--judge-model", default=DEFAULT_JUDGE)
@@ -585,7 +730,11 @@ def main():
     judged_traces = args.output_dir / "judged_traces.jsonl"
 
     if args.stage in {"prepare", "all"}:
-        prepare(args.output_dir, args.split)
+        prepare(
+            args.output_dir,
+            args.split,
+            num_overrefusal_prompts=args.num_overrefusal_prompts,
+        )
     if args.stage in {"generate", "all"}:
         generate_traces(
             generation_prompts,
