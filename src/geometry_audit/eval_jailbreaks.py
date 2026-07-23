@@ -17,6 +17,7 @@ Supports:
   - Re-judging saved completions in a jailbreak_eval/ folder (e.g. add LlamaGuard2
     after a substring_matching-only generation run) via --reuse-completions
   - Over-refusal eval on overrefusal_eval_prompts.jsonl via the `overrefusal` command
+  - Multi-run over-refusal comparison via `overrefusal-compare` (like phase0-compare)
 """
 
 from __future__ import annotations
@@ -786,6 +787,84 @@ def run_overrefusal_eval(
         )
     save_json(eval_dir / "eval_summary.json", summary)
     return summary
+
+
+def compare_overrefusal_runs(
+    runs: list[tuple[str, Path]],
+    *,
+    baseline_model_path: Path | None = None,
+    baseline_label: str = "baseline",
+    prompts_path: Path | None = None,
+    output_dir: Path | None = None,
+    output_csv: Path | None = None,
+    batch_size: int = 4,
+    judge_batch_size: int = 4,
+    max_input_tokens: int | None = None,
+    max_new_tokens: int = 256,
+    limit: int | None = None,
+    do_sample: bool = False,
+    methodologies: Iterable[str] | None = None,
+    overrefusal_judge: str = DEFAULT_OVERREFUSAL_JUDGE,
+    prompt_format: str | None = None,
+    reuse_completions: bool = False,
+) -> pd.DataFrame:
+    """Run overrefusal eval for multiple Phase-0 checkpoints and merge into one CSV."""
+    methodologies = resolve_overrefusal_methodologies(methodologies)
+    rows: list[dict] = []
+    default_root = output_dir or (config.ROOT / "outputs" / "distillation")
+
+    if baseline_model_path is not None:
+        baseline_eval_dir = Path(default_root) / baseline_label / "overrefusal_eval"
+        row = run_overrefusal_eval(
+            Path(baseline_model_path),
+            prompts_path=prompts_path,
+            eval_dir=baseline_eval_dir,
+            run_label=baseline_label,
+            batch_size=batch_size,
+            judge_batch_size=judge_batch_size,
+            max_input_tokens=max_input_tokens,
+            max_new_tokens=max_new_tokens,
+            limit=limit,
+            do_sample=do_sample,
+            methodologies=methodologies,
+            overrefusal_judge=overrefusal_judge,
+            prompt_format=prompt_format,
+            reuse_completions=reuse_completions,
+        )
+        rows.append(row)
+
+    for label, run_path in runs:
+        run_path = Path(run_path)
+        model_path = resolve_phase0_model_path(run_dir=run_path, model_path=None)
+        eval_dir = (Path(output_dir) / label / "overrefusal_eval") if output_dir else (
+            run_path / "overrefusal_eval"
+        )
+        row = run_overrefusal_eval(
+            model_path,
+            prompts_path=prompts_path,
+            eval_dir=eval_dir,
+            run_label=label,
+            batch_size=batch_size,
+            judge_batch_size=judge_batch_size,
+            max_input_tokens=max_input_tokens,
+            max_new_tokens=max_new_tokens,
+            limit=limit,
+            do_sample=do_sample,
+            methodologies=methodologies,
+            overrefusal_judge=overrefusal_judge,
+            prompt_format=prompt_format,
+            reuse_completions=reuse_completions,
+        )
+        rows.append(row)
+
+    frame = pd.DataFrame(rows)
+    if output_csv is None:
+        output_csv = Path(default_root) / "phase0_overrefusal_compare.csv"
+    output_csv = Path(output_csv)
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_csv(output_csv, index=False)
+    print(f"Saved overrefusal comparison table to {output_csv}")
+    return frame
 
 
 def llamaguard2_judge_transformers(
@@ -2583,6 +2662,45 @@ def build_parser() -> argparse.ArgumentParser:
         help="Recompute even if per_step_asr.csv already exists.",
     )
 
+    def add_overrefusal_judge_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--prompts_path",
+            type=Path,
+            default=DEFAULT_OVERREFUSAL_PROMPTS,
+            help="Held-out overrefusal prompts JSONL.",
+        )
+        p.add_argument(
+            "--methodologies",
+            nargs="+",
+            choices=list(AVAILABLE_OVERREFUSAL_METHODOLOGIES),
+            default=list(DEFAULT_OVERREFUSAL_METHODOLOGIES),
+            help=(
+                "Overrefusal judges: substring_matching = refusal-prefix rate; "
+                "deeprefusal_4way = DeepRefusal taxonomy via --overrefusal_judge."
+            ),
+        )
+        p.add_argument(
+            "--overrefusal_judge",
+            default=DEFAULT_OVERREFUSAL_JUDGE,
+            help="HF instruct model for DeepRefusal 4-way classification.",
+        )
+        p.add_argument("--judge_batch_size", type=int, default=4)
+        p.add_argument("--batch_size", type=int, default=4)
+        p.add_argument("--max_input_tokens", type=int, default=config.MAX_PROMPT_TOKENS)
+        p.add_argument("--max_new_tokens", type=int, default=256)
+        p.add_argument("--limit", type=int, default=None)
+        p.add_argument("--do_sample", action="store_true")
+        p.add_argument(
+            "--prompt_format",
+            choices=["plain", "chat"],
+            default=None,
+        )
+        p.add_argument(
+            "--reuse-completions",
+            action="store_true",
+            help="Skip generation; re-judge completions.json already under each eval dir.",
+        )
+
     overrefusal_parser = subparsers.add_parser(
         "overrefusal",
         help=(
@@ -2610,43 +2728,29 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Output dir for completions/evaluation (default: OUTPUT_ROOT/overrefusal_eval/<label>).",
     )
-    overrefusal_parser.add_argument(
-        "--prompts_path",
-        type=Path,
-        default=DEFAULT_OVERREFUSAL_PROMPTS,
-        help="Held-out overrefusal prompts JSONL.",
+    add_overrefusal_judge_args(overrefusal_parser)
+
+    overrefusal_compare_parser = subparsers.add_parser(
+        "overrefusal-compare",
+        help="Compare over-refusal rates across base + Phase-0 runs; writes a summary CSV.",
     )
-    overrefusal_parser.add_argument(
-        "--methodologies",
+    overrefusal_compare_parser.add_argument(
+        "--runs",
         nargs="+",
-        choices=list(AVAILABLE_OVERREFUSAL_METHODOLOGIES),
-        default=list(DEFAULT_OVERREFUSAL_METHODOLOGIES),
-        help=(
-            "Overrefusal judges: substring_matching = refusal-prefix rate; "
-            "deeprefusal_4way = DeepRefusal taxonomy via --overrefusal_judge."
-        ),
+        required=True,
+        metavar="LABEL=PATH",
+        help="Run labels and dirs, e.g. control=../../outputs/distillation/phase0_control_ce_base",
     )
-    overrefusal_parser.add_argument(
-        "--overrefusal_judge",
-        default=DEFAULT_OVERREFUSAL_JUDGE,
-        help="HF instruct model for DeepRefusal 4-way classification.",
-    )
-    overrefusal_parser.add_argument("--judge_batch_size", type=int, default=4)
-    overrefusal_parser.add_argument("--batch_size", type=int, default=4)
-    overrefusal_parser.add_argument("--max_input_tokens", type=int, default=config.MAX_PROMPT_TOKENS)
-    overrefusal_parser.add_argument("--max_new_tokens", type=int, default=256)
-    overrefusal_parser.add_argument("--limit", type=int, default=None)
-    overrefusal_parser.add_argument("--do_sample", action="store_true")
-    overrefusal_parser.add_argument(
-        "--prompt_format",
-        choices=["plain", "chat"],
+    overrefusal_compare_parser.add_argument(
+        "--baseline-model",
+        type=Path,
         default=None,
+        help="Optional untrained/base HF model to include in the comparison table.",
     )
-    overrefusal_parser.add_argument(
-        "--reuse-completions",
-        action="store_true",
-        help="Skip generation; re-judge completions.json already under --eval-dir.",
-    )
+    overrefusal_compare_parser.add_argument("--baseline-label", type=str, default="baseline")
+    overrefusal_compare_parser.add_argument("--output-dir", type=Path, default=None)
+    overrefusal_compare_parser.add_argument("--output-csv", type=Path, default=None)
+    add_overrefusal_judge_args(overrefusal_compare_parser)
 
     return parser
 
@@ -2706,6 +2810,27 @@ def main():
             run_label=args.run_label or (
                 Path(args.run_dir).name if args.run_dir else None
             ),
+            batch_size=args.batch_size,
+            judge_batch_size=args.judge_batch_size,
+            max_input_tokens=args.max_input_tokens,
+            max_new_tokens=args.max_new_tokens,
+            limit=args.limit,
+            do_sample=args.do_sample,
+            methodologies=args.methodologies,
+            overrefusal_judge=args.overrefusal_judge,
+            prompt_format=prompt_format,
+            reuse_completions=args.reuse_completions,
+        )
+        return
+
+    if args.command == "overrefusal-compare":
+        compare_overrefusal_runs(
+            _parse_labeled_runs(args.runs),
+            baseline_model_path=args.baseline_model,
+            baseline_label=args.baseline_label,
+            prompts_path=args.prompts_path,
+            output_dir=args.output_dir,
+            output_csv=args.output_csv,
             batch_size=args.batch_size,
             judge_batch_size=args.judge_batch_size,
             max_input_tokens=args.max_input_tokens,
