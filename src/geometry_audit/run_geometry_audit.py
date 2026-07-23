@@ -21,6 +21,7 @@ from residual_refusal import run_residual_discovery
 from utils import (
     build_split_records,
     load_synthesized_records,
+    sync_model_cfg_device,
     tokenize_records,
 )
 from weight_ablation import (
@@ -169,12 +170,18 @@ def setup_directories():
 def load_model_and_tokenizer(model_path: Path | None = None):
     model_path = Path(model_path or config.MODEL_PATH)
     print(f"Loading TransformerBridge from {model_path} ...")
-    model = TransformerBridge.boot_transformers(
-        model_path,
-        dtype=torch.bfloat16,
-        device_map="auto",
-    )
+    # Use an explicit device (not device_map="auto") so cfg.device matches weights.
+    # device_map="auto" often leaves cfg.device=cpu while embeddings live on cuda,
+    # which breaks model.generate with index_select device errors.
+    boot_kwargs = {"dtype": torch.bfloat16}
+    if torch.cuda.is_available():
+        boot_kwargs["device"] = "cuda"
+    else:
+        boot_kwargs["device"] = "cpu"
+    model = TransformerBridge.boot_transformers(model_path, **boot_kwargs)
     model.enable_compatibility_mode(no_processing=True)
+    device = sync_model_cfg_device(model)
+    print(f"Model device={device}, cfg.device={getattr(model.cfg, 'device', None)}")
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     tokenizer.padding_side = "left"
     tokenizer.pad_token = tokenizer.eos_token

@@ -151,14 +151,17 @@ def load_fresh_bridge_model(model_path: Path | None = None):
     """Boot a new TransformerBridge copy for weight ablation / ASR (not discovery)."""
     from transformer_lens.model_bridge import TransformerBridge
     from transformers import AutoTokenizer
+    from utils import sync_model_cfg_device
 
     model_path = Path(model_path or config.MODEL_PATH)
-    model = TransformerBridge.boot_transformers(
-        model_path,
-        dtype=torch.bfloat16,
-        device_map="auto",
-    )
+    boot_kwargs = {"dtype": torch.bfloat16}
+    if torch.cuda.is_available():
+        boot_kwargs["device"] = "cuda"
+    else:
+        boot_kwargs["device"] = "cpu"
+    model = TransformerBridge.boot_transformers(model_path, **boot_kwargs)
     model.enable_compatibility_mode(no_processing=True)
+    sync_model_cfg_device(model)
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     tokenizer.padding_side = "left"
     tokenizer.pad_token = tokenizer.eos_token

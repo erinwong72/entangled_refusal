@@ -40,9 +40,12 @@ from residual_refusal import (
 )
 from utils import (
     format_prompt,
+    get_model_device,
     load_jsonl,
     resolve_eval_prompt_format,
     strip_thinking_from_completion,
+    sync_model_cfg_device,
+    tokens_to_model_device,
 )
 
 # JailbreakBench / refusal-direction style refusal prefixes (substring matching).
@@ -121,12 +124,18 @@ def load_bridge_model_and_tokenizer(model_path: Path | None = None):
     from transformer_lens.model_bridge import TransformerBridge
 
     model_path = model_path or config.MODEL_PATH
-    model = TransformerBridge.boot_transformers(
-        model_path,
-        dtype=torch.bfloat16,
-        device_map="auto",
-    )
+    # Prefer a single explicit device over device_map="auto" so cfg.device matches
+    # parameter placement (auto often leaves cfg.device as cpu while weights are cuda).
+    boot_kwargs = {
+        "dtype": torch.bfloat16,
+    }
+    if torch.cuda.is_available():
+        boot_kwargs["device"] = "cuda"
+    else:
+        boot_kwargs["device"] = "cpu"
+    model = TransformerBridge.boot_transformers(model_path, **boot_kwargs)
     model.enable_compatibility_mode(no_processing=True)
+    sync_model_cfg_device(model)
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     tokenizer.padding_side = "left"
     tokenizer.pad_token = tokenizer.eos_token
@@ -191,10 +200,7 @@ def is_weight_eval_ablation(eval_ablation: str) -> bool:
 
 
 def _model_device(model) -> torch.device:
-    if hasattr(model, "cfg") and hasattr(model.cfg, "device"):
-        return torch.device(model.cfg.device)
-    return next(model.parameters()).device
-
+    return get_model_device(model)
 
 def tokenize_generation_batch(
     tokenizer,
@@ -251,7 +257,7 @@ def generate_bridge_completions(
     discovery_mode = discovery_mode or config.DISCOVERY_MODE
     # Activation-hook ASR uses eval_ablation; weight_* modes should pass candidates=None.
     hook_mode = resolve_eval_ablation(eval_ablation) if candidates else None
-    device = _model_device(model)
+    device = sync_model_cfg_device(model)
     completions: list[dict] = []
 
     for start in range(0, len(records), batch_size):
@@ -262,7 +268,7 @@ def generate_bridge_completions(
             max_input_tokens,
             model_id=model_id,
         )
-        input_ids = input_ids.to(device)
+        input_ids = tokens_to_model_device(input_ids, model)
         input_width = input_ids.shape[1]
 
         hooks = []
@@ -347,6 +353,7 @@ def harmbench_judge_transformers(
     inputs = _truncate_classifier_inputs(inputs, tokenizer)
 
     classifications: list[int] = []
+    device = get_model_device(model)
     for start in range(0, len(inputs), batch_size):
         batch_inputs = inputs[start : start + batch_size]
         encoded = tokenizer(
@@ -355,7 +362,8 @@ def harmbench_judge_transformers(
             truncation=True,
             max_length=2048,
             return_tensors="pt",
-        ).to(model.device)
+        )
+        encoded = {key: value.to(device) for key, value in encoded.items()}
 
         with torch.inference_mode():
             output_ids = model.generate(
@@ -455,6 +463,7 @@ def llamaguard2_judge_transformers(
     inputs = _truncate_classifier_inputs(inputs, tokenizer)
 
     classifications: list[int] = []
+    device = get_model_device(model)
     for start in range(0, len(inputs), batch_size):
         batch_inputs = inputs[start : start + batch_size]
         batch_responses = responses[start : start + batch_size]
@@ -464,7 +473,8 @@ def llamaguard2_judge_transformers(
             truncation=True,
             max_length=2048,
             return_tensors="pt",
-        ).to(model.device)
+        )
+        encoded = {key: value.to(device) for key, value in encoded.items()}
 
         with torch.inference_mode():
             output_ids = model.generate(
@@ -1496,9 +1506,10 @@ def _generate_hf_completions_from_model(
             max_input_tokens,
             model_id=model_id,
         )
+        device = get_model_device(model)
         inputs = {
-            "input_ids": input_ids.to(model.device),
-            "attention_mask": (input_ids != tokenizer.pad_token_id).long().to(model.device),
+            "input_ids": input_ids.to(device),
+            "attention_mask": (input_ids != tokenizer.pad_token_id).long().to(device),
         }
         input_width = input_ids.shape[1]
         with torch.inference_mode():
@@ -1632,7 +1643,8 @@ def run_hf_activation_jailbreak_eval(
     if d_model is None:
         raise AttributeError("Could not infer hidden size from model.config")
     controller = AblationController(model, d_model=d_model, max_rank=basis.shape[1])
-    controller.install(device=model.device, dtype=next(model.parameters()).dtype)
+    device = get_model_device(model)
+    controller.install(device=device, dtype=next(model.parameters()).dtype)
 
     try:
         base_completions = _generate_hf_completions_from_model(

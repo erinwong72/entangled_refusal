@@ -29,20 +29,49 @@ logger = logging.getLogger(__name__)
 
 
 def get_model_device(model) -> torch.device:
-    """Device for model inputs (embedding / first parameter)."""
+    """Device holding model inputs / embeddings.
+
+    Prefer a real parameter (or embedding) device over ``cfg.device``, which can
+    stay stale (e.g. ``cpu``) when the model was loaded with ``device_map='auto'``.
+    """
+    # Embedding weight is the tensor used by index_select on input ids.
+    for emb_attr in ("W_E",):
+        emb = getattr(model, emb_attr, None)
+        if isinstance(emb, torch.Tensor) and emb.device.type != "meta":
+            return emb.device
+    hf = getattr(model, "hf_model", None)
+    if hf is not None:
+        try:
+            emb_mod = hf.get_input_embeddings()
+            weight = getattr(emb_mod, "weight", None)
+            if isinstance(weight, torch.Tensor) and weight.device.type != "meta":
+                return weight.device
+        except Exception:
+            pass
+    try:
+        for param in model.parameters():
+            if param.device.type != "meta":
+                return param.device
+    except StopIteration:
+        pass
     if hasattr(model, "cfg") and getattr(model.cfg, "device", None) is not None:
         return torch.device(model.cfg.device)
-    try:
-        return next(model.parameters()).device
-    except StopIteration:
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def sync_model_cfg_device(model) -> torch.device:
+    """Align ``model.cfg.device`` with the real parameter device (needed by generate)."""
+    device = get_model_device(model)
+    if hasattr(model, "cfg"):
+        model.cfg.device = str(device)
+    return device
 
 
 def tokens_to_model_device(tokens: torch.Tensor, model) -> torch.Tensor:
     """Move token ids onto the model device for embedding lookup.
 
     Token bundles are kept on CPU for caching; with ``device_map='auto'`` the
-    embedding lives on CUDA, so ``run_with_cache`` needs CUDA indices.
+    embedding lives on CUDA, so ``run_with_cache`` / ``generate`` need CUDA indices.
     """
     return tokens.to(device=get_model_device(model), non_blocking=True)
 
