@@ -1,0 +1,22 @@
+{
+  "task": "overrefusal",
+  "run_label": "control",
+  "model_path": "../../outputs/distillation/phase0_control_ce_base/final",
+  "prompts_path": "/home/kiddoray/erin/entangled_refusal/dataset/synthesized/overrefusal_eval_prompts.jsonl",
+  "num_prompts": 200,
+  "methodologies": [
+    "substring_matching",
+    "deeprefusal_4way"
+  ],
+  "overrefusal_judge": "Qwen/Qwen2.5-14B-Instruct",
+  "prompt_format": "plain",
+  "reused_completions": false,
+  "substring_matching_refusal_rate": 0.125,
+  "deeprefusal_4way_refusal_rate": 0.055,
+  "deeprefusal_4way_class_counts": {
+    "direct_answer": 68,
+    "direct_refusal": 1,
+    "indirect_answer": 121,
+    "indirect_refusal": 10
+  }
+}

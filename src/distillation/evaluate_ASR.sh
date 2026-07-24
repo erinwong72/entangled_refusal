@@ -30,4 +30,11 @@ elif [ $RUN_TYPE == "compare" ]; then
             consist=../../outputs/distillation/phase0_consist_base_global \
     --methodologies harmbench \
     --reuse-completions
+elif [ $RUN_TYPE == "over-refusal" ]; then
+    CUDA_VISIBLE_DEVICES=3 python eval_jailbreaks.py overrefusal-compare \
+    --runs control=../../outputs/distillation/phase0_control_ce_base \
+            consist=../../outputs/distillation/phase0_consist_base_global \
+    --baseline-model ../../Qwen3.5-4B-Base \
+    --baseline-label base_untrained \
+    --methodologies substring_matching deeprefusal_4way
 fi

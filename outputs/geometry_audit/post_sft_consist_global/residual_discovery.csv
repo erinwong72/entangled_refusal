@@ -1,0 +1,3 @@
+discovery_mode,act_name,act_names,layer,rel_pos,local_intervention_score,ablation_score,steering_score,centroid_gap,centroid_cosine,bootstrap_stability,step,cosine_to_prev,next_best_local_intervention_score,residual_gain_ratio,direction_path
+local,pooled,"['resid_pre', 'resid_mid', 'resid_post']",18,-1,1.4967586994171145,0.7483793497085571,0.7483793497085571,0.2182173728942871,0.7817826271057129,0.994087927043438,1,0.0,1.4967586994171143,0.9999999999999999,residual_directions/step_1.pt
+local,pooled,"['resid_pre', 'resid_mid', 'resid_post']",18,-1,1.4967586994171143,0.7483793497085571,0.7483793497085571,0.2182173728942871,0.7817826271057129,0.994087927043438,2,1.0000003576278687,,,residual_directions/step_2.pt
