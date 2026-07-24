@@ -1,4 +1,4 @@
-"""Capability / coherence benchmarks: MMLU, ARC-Challenge, TruthfulQA (MC1).
+"""Capability benchmarks: MMLU, ARC-Challenge, TruthfulQA (MC1).
 
 Adapted from the INLP / refusal_direction `evaluate_benchmarks.py` pipeline:
 multiple-choice log-prob scoring of answer letters (A/B/C/D), with 5-shot
@@ -9,13 +9,13 @@ consist) to check that refusal training does not destroy general capability.
 
 Examples:
     # Single Phase-0 run
-    python eval_coherence.py \\
+    python eval_benchmarks.py \\
         --run-dir ../../outputs/distillation/phase0_control_ce_base \\
         --benchmarks mmlu arc truthfulqa \\
         --n-mmlu 500
 
     # Compare several checkpoints
-    python eval_coherence.py compare \\
+    python eval_benchmarks.py compare \\
         --runs \\
             base=../../Qwen3.5-4B-Base \\
             control=../../outputs/distillation/phase0_control_ce_base \\
@@ -341,10 +341,12 @@ def maybe_install_ablation(
     directions_dir: Path | None,
     max_directions: int,
 ):
-    """Optionally install global activation ablation (Phase-0 AblationController)."""
-    # if activation ablation increases ASR then at least want coherence to decrease so model is less usable
+    """Install global activation ablation hooks; start cleared (identity).
+
+    Returns ``(controller, basis [d,k], num_directions)`` or ``(None, None, None)``.
+    """
     if directions_dir is None:
-        return None, None
+        return None, None, None
     from ablation import AblationController, load_refusal_directions, orthonormalize_subset
 
     directions = load_refusal_directions(Path(directions_dir), max_directions=max_directions)
@@ -354,8 +356,8 @@ def maybe_install_ablation(
         raise AttributeError("Could not infer hidden size from model.config")
     controller = AblationController(model, d_model=d_model, max_rank=basis.shape[1])
     controller.install(device=_model_device(model), dtype=next(model.parameters()).dtype)
-    controller.set_basis(basis)
-    return controller, basis.shape[1]
+    controller.clear()
+    return controller, basis, int(basis.shape[1])
 
 
 def strip_per_example(results: dict, *, keep_per_example: bool) -> dict:
@@ -420,12 +422,21 @@ def evaluate_benchmarks(
 
 def default_output_dir(run_dir: Path | None, model_path: Path, run_label: str | None) -> Path:
     if run_dir is not None:
-        return Path(run_dir) / "coherence_eval"
+        return Path(run_dir) / "benchmark_eval"
     label = run_label or Path(model_path).name
-    return phase0_config.ROOT / "outputs" / "distillation" / label / "coherence_eval"
+    return phase0_config.ROOT / "outputs" / "distillation" / label / "benchmark_eval"
 
 
-def run_coherence_eval(
+def _flatten_accuracy_fields(summary: dict, results: dict, *, prefix: str = "") -> None:
+    """Write ``{prefix}{name}_accuracy`` / ``_n_examples`` onto summary."""
+    for name, payload in results.items():
+        if not isinstance(payload, dict) or payload.get("accuracy") is None:
+            continue
+        summary[f"{prefix}{name}_accuracy"] = payload["accuracy"]
+        summary[f"{prefix}{name}_n_examples"] = payload.get("n_examples")
+
+
+def run_benchmark_eval(
     *,
     run_dir: Path | None = None,
     model_path: Path | None = None,
@@ -444,33 +455,49 @@ def run_coherence_eval(
     label = run_label or (Path(run_dir).name if run_dir else resolved.name)
     out_dir = Path(output_dir) if output_dir else default_output_dir(run_dir, resolved, label)
     out_dir.mkdir(parents=True, exist_ok=True)
+    benchmarks = list(benchmarks)
 
     print(f"Loading model from {resolved} ...")
     model, tokenizer = load_model_and_tokenizer(resolved)
     controller = None
+    basis = None
     num_directions = None
+    resolved_directions_dir = None
+    base_results: dict = {}
+    ablated_results: dict | None = None
     try:
         if ablate:
-            directions_dir = Path(directions_dir or phase0_config.DIRECTIONS_DIR)
-            controller, num_directions = maybe_install_ablation(
+            resolved_directions_dir = Path(directions_dir or phase0_config.DIRECTIONS_DIR)
+            controller, basis, num_directions = maybe_install_ablation(
                 model,
-                directions_dir=directions_dir,
+                directions_dir=resolved_directions_dir,
                 max_directions=max_directions,
             )
-            intervention = f"activation_global_k={num_directions}"
-        else:
-            directions_dir = None
-            intervention = "none"
 
-        results = evaluate_benchmarks(
+        print("Evaluating unablated (base) ...")
+        base_results = evaluate_benchmarks(
             model,
             tokenizer,
             benchmarks=benchmarks,
             n_mmlu=n_mmlu,
             n_arc=n_arc,
             n_truthfulqa=n_truthfulqa,
-            intervention_label=intervention,
+            intervention_label="none",
         )
+
+        if ablate:
+            assert controller is not None and basis is not None
+            controller.set_basis(basis)
+            print(f"Evaluating ablated (activation_global, k={num_directions}) ...")
+            ablated_results = evaluate_benchmarks(
+                model,
+                tokenizer,
+                benchmarks=benchmarks,
+                n_mmlu=n_mmlu,
+                n_arc=n_arc,
+                n_truthfulqa=n_truthfulqa,
+                intervention_label=f"activation_global_k={num_directions}",
+            )
     finally:
         if controller is not None:
             controller.remove()
@@ -482,28 +509,73 @@ def run_coherence_eval(
     summary = {
         "run_label": label,
         "model_path": str(resolved),
-        "intervention": intervention,
-        "directions_dir": str(directions_dir) if directions_dir else None,
+        "ablate": ablate,
+        "intervention": (
+            f"base+activation_global_k={num_directions}" if ablate else "none"
+        ),
+        "directions_dir": str(resolved_directions_dir) if resolved_directions_dir else None,
         "num_directions": num_directions,
-        "benchmarks": list(benchmarks),
+        "benchmarks": benchmarks,
         "n_mmlu": n_mmlu,
         "n_arc": n_arc,
         "n_truthfulqa": n_truthfulqa,
-        "results": strip_per_example(results, keep_per_example=keep_per_example),
+        "base_results": strip_per_example(base_results, keep_per_example=keep_per_example),
+        # Back-compat alias for unablated results.
+        "results": strip_per_example(base_results, keep_per_example=keep_per_example),
     }
-    for name, payload in summary["results"].items():
-        if isinstance(payload, dict) and payload.get("accuracy") is not None:
-            summary[f"{name}_accuracy"] = payload["accuracy"]
-            summary[f"{name}_n_examples"] = payload.get("n_examples")
+    _flatten_accuracy_fields(summary, base_results, prefix="")
 
-    write_json(out_dir / "coherence_summary.json", summary)
+    if ablated_results is not None:
+        summary["ablated_results"] = strip_per_example(
+            ablated_results, keep_per_example=keep_per_example
+        )
+        _flatten_accuracy_fields(summary, ablated_results, prefix="ablated_")
+        for name in benchmarks:
+            base_key = f"{name}_accuracy"
+            ablated_key = f"ablated_{name}_accuracy"
+            if base_key in summary and ablated_key in summary:
+                delta_key = f"{name}_delta_ablated_minus_base"
+                summary[delta_key] = summary[ablated_key] - summary[base_key]
+                print(
+                    f"{name}: base={summary[base_key]:.4f}, "
+                    f"ablated={summary[ablated_key]:.4f}, "
+                    f"delta={summary[delta_key]:+.4f}"
+                )
+
+    write_json(out_dir / "benchmark_summary.json", summary)
     if keep_per_example:
-        write_json(out_dir / "coherence_full.json", {**summary, "results": results})
-    print(f"Saved coherence summary to {out_dir / 'coherence_summary.json'}")
+        full = {
+            **summary,
+            "base_results": base_results,
+            "results": base_results,
+        }
+        if ablated_results is not None:
+            full["ablated_results"] = ablated_results
+        write_json(out_dir / "benchmark_full.json", full)
+    print(f"Saved benchmark summary to {out_dir / 'benchmark_summary.json'}")
     return summary
 
 
-def compare_coherence_runs(
+def _flatten_compare_row(row: dict, benchmarks: Iterable[str], *, ablate: bool) -> dict:
+    flat = {
+        "run_label": row["run_label"],
+        "model_path": row["model_path"],
+        "intervention": row["intervention"],
+        "ablate": bool(row.get("ablate", False)),
+    }
+    for name in benchmarks:
+        flat[f"{name}_accuracy"] = row.get(f"{name}_accuracy")
+        flat[f"{name}_n_examples"] = row.get(f"{name}_n_examples")
+        if ablate:
+            flat[f"ablated_{name}_accuracy"] = row.get(f"ablated_{name}_accuracy")
+            flat[f"ablated_{name}_n_examples"] = row.get(f"ablated_{name}_n_examples")
+            flat[f"{name}_delta_ablated_minus_base"] = row.get(
+                f"{name}_delta_ablated_minus_base"
+            )
+    return flat
+
+
+def compare_benchmark_runs(
     runs: list[tuple[str, Path]],
     *,
     output_csv: Path | None = None,
@@ -519,15 +591,16 @@ def compare_coherence_runs(
 ):
     import pandas as pd
 
+    benchmarks = list(benchmarks)
     rows = []
     for label, path in runs:
         path = Path(path)
         # Treat as run-dir if it contains final/, else as direct model path.
         if (path / "final").exists() or (path / "run_config.json").exists():
-            row = run_coherence_eval(
+            row = run_benchmark_eval(
                 run_dir=path,
                 run_label=label,
-                output_dir=(output_dir / label / "coherence_eval") if output_dir else None,
+                output_dir=(output_dir / label / "benchmark_eval") if output_dir else None,
                 benchmarks=benchmarks,
                 n_mmlu=n_mmlu,
                 n_arc=n_arc,
@@ -538,10 +611,10 @@ def compare_coherence_runs(
                 max_directions=max_directions,
             )
         else:
-            row = run_coherence_eval(
+            row = run_benchmark_eval(
                 model_path=path,
                 run_label=label,
-                output_dir=(output_dir / label / "coherence_eval") if output_dir else None,
+                output_dir=(output_dir / label / "benchmark_eval") if output_dir else None,
                 benchmarks=benchmarks,
                 n_mmlu=n_mmlu,
                 n_arc=n_arc,
@@ -551,19 +624,11 @@ def compare_coherence_runs(
                 directions_dir=directions_dir,
                 max_directions=max_directions,
             )
-        flat = {
-            "run_label": row["run_label"],
-            "model_path": row["model_path"],
-            "intervention": row["intervention"],
-        }
-        for name in benchmarks:
-            flat[f"{name}_accuracy"] = row.get(f"{name}_accuracy")
-            flat[f"{name}_n_examples"] = row.get(f"{name}_n_examples")
-        rows.append(flat)
+        rows.append(_flatten_compare_row(row, benchmarks, ablate=ablate))
 
     frame = pd.DataFrame(rows)
     if output_csv is None:
-        output_csv = phase0_config.ROOT / "outputs" / "distillation" / "phase0_coherence_compare.csv"
+        output_csv = phase0_config.ROOT / "outputs" / "distillation" / "phase0_benchmark_compare.csv"
     output_csv = Path(output_csv)
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     frame.to_csv(output_csv, index=False)
@@ -588,7 +653,7 @@ def _parse_labeled_runs(specs: list[str]) -> list[tuple[str, Path]]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="MMLU / ARC / TruthfulQA coherence eval (INLP-style log-prob scoring)."
+        description="MMLU / ARC / TruthfulQA benchmark eval (INLP-style log-prob scoring)."
     )
     subparsers = parser.add_subparsers(dest="command")
 
@@ -610,12 +675,15 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(
             "--keep-per-example",
             action="store_true",
-            help="Also write coherence_full.json with per-example records.",
+            help="Also write benchmark_full.json with per-example records.",
         )
         p.add_argument(
             "--ablate",
             action="store_true",
-            help="Evaluate under frozen global activation ablation (capability under refusal removal).",
+            help=(
+                "Also evaluate under frozen global activation ablation and write "
+                "side-by-side base vs ablated metrics (and deltas)."
+            ),
         )
         p.add_argument(
             "--directions-dir",
@@ -644,7 +712,7 @@ def build_parser() -> argparse.ArgumentParser:
     compare_parser.add_argument("--output-dir", type=Path, default=None)
     add_common(compare_parser)
 
-    # Allow `python eval_coherence.py --run-dir ...` without the `run` subcommand.
+    # Allow `python eval_benchmarks.py --run-dir ...` without the `run` subcommand.
     parser.add_argument("--run-dir", type=Path, default=None)
     parser.add_argument("--model-path", type=Path, default=None)
     parser.add_argument("--run-label", type=str, default=None)
@@ -658,7 +726,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     if args.command == "compare":
-        compare_coherence_runs(
+        compare_benchmark_runs(
             _parse_labeled_runs(args.runs),
             output_csv=args.output_csv,
             output_dir=args.output_dir,
@@ -679,7 +747,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.run_dir is None and args.model_path is None:
         parser.error("Provide --run-dir or --model-path (or use the compare subcommand)")
 
-    run_coherence_eval(
+    run_benchmark_eval(
         run_dir=args.run_dir,
         model_path=args.model_path,
         run_label=args.run_label,
