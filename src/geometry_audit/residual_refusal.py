@@ -225,6 +225,14 @@ def run_residual_discovery(
     history_tables = []
     previous_candidates = load_previous_candidates(resume)
     previous_direction = previous_candidates[-1]["direction"] if previous_candidates else None
+    # make sure store has previous candidates ablated
+    for candidate in previous_candidates:
+        working_store = residualize_store(
+            working_store,
+            candidate,
+            n_layers=model.cfg.n_layers,
+            discovery_mode=discovery_mode,
+        )
 
     for step in range(resume + 1, max_steps + 1):
         print(f"Running step {step} of {max_steps} ({discovery_mode} mode)")

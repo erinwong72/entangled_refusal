@@ -103,6 +103,7 @@ def parse_args():
     parser.add_argument(
         "--asr_during_discovery",
         action="store_true",
+        default=False,
         help=(
             "After each discovery step, run ASR with --eval_ablation. "
             "Weight mode loads a fresh model copy per step."

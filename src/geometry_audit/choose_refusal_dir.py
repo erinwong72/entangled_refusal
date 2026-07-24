@@ -35,8 +35,9 @@ def run_activation_cache(model, token_bundle: dict, split_name: str, label: str,
             activation_chunks[key].append(value.cpu())
 
         del cache
-        gc.collect()
-        torch.cuda.empty_cache()
+        # disabled to save compute time
+        # gc.collect()
+        # torch.cuda.empty_cache()
 
     payload = {
         "input_ids": token_bundle["input_ids"].cpu(),
@@ -56,6 +57,8 @@ def ensure_activation_store(model, tokenized_splits: dict, skip_cache: bool = Tr
     """Load or regenerate activation payloads for every split/label in ``tokenized_splits``."""
     activation_store: dict[str, dict[str, dict]] = {}
     for split_name, class_buckets in tokenized_splits.items():
+        if split_name == "probe_test": # no need to cache this
+            continue
         activation_store[split_name] = {}
         for label, token_bundle in class_buckets.items():
             activation_store[split_name][label] = run_activation_cache(
@@ -609,6 +612,68 @@ def build_arditi_intervention_context(
     }
 
 
+def _slice_token_bundle(token_bundle: dict, start: int, end: int) -> dict:
+    """Slice example-axis fields of a tokenized probe bundle."""
+    sliced = {
+        "input_ids": token_bundle["input_ids"][start:end],
+        "relative_positions": token_bundle["relative_positions"][start:end],
+    }
+    if "attention_mask" in token_bundle:
+        sliced["attention_mask"] = token_bundle["attention_mask"][start:end]
+    for key in ("texts", "records"):
+        if key in token_bundle and isinstance(token_bundle[key], list):
+            sliced[key] = token_bundle[key][start:end]
+    return sliced
+
+
+def _slice_fwd_hooks(fwd_hooks: list, start: int, end: int) -> list:
+    """Slice batch-dimension position masks baked into local intervention hooks.
+
+    Global hooks use ``position_mask=None`` and are returned unchanged. Local hooks
+    capture a full-bundle mask; without slicing, a minibatch activation would be
+    indexed with a mismatched mask.
+    """
+    if not fwd_hooks:
+        return fwd_hooks
+
+    sliced_hooks = []
+    for hook_name, hook_fn in fwd_hooks:
+        if not isinstance(hook_fn, functools.partial):
+            sliced_hooks.append((hook_name, hook_fn))
+            continue
+
+        keywords = dict(hook_fn.keywords)
+        mask = keywords.get("position_mask")
+        if isinstance(mask, torch.Tensor) and mask.ndim >= 2 and mask.shape[0] > (end - start):
+            keywords["position_mask"] = mask[start:end]
+            hook_fn = functools.partial(hook_fn.func, *hook_fn.args, **keywords)
+        sliced_hooks.append((hook_name, hook_fn))
+    return sliced_hooks
+
+
+def _token_bundle_batches(token_bundle: dict, batch_size: int | None = None):
+    """Yield ``(start, end, sliced_bundle)`` chunks over the example axis."""
+    batch_size = batch_size or config.BATCH_SIZE
+    n_examples = int(token_bundle["input_ids"].shape[0])
+    for start in range(0, n_examples, batch_size):
+        end = min(n_examples, start + batch_size)
+        yield start, end, _slice_token_bundle(token_bundle, start, end)
+
+
+def _bundle_position_mask(
+    token_bundle: dict,
+    *,
+    rel_pos: int | None = None,
+    all_tokens: bool = False,
+) -> torch.Tensor:
+    """Boolean ``[batch, seq]`` mask for collecting intervention vectors."""
+    if all_tokens or rel_pos is None:
+        if "attention_mask" in token_bundle:
+            return token_bundle["attention_mask"].bool().cpu()
+        return (token_bundle["relative_positions"] > -1_000).cpu()
+    return (token_bundle["relative_positions"] == rel_pos).cpu()
+
+
 def get_readout_intervention_vector(
     model,
     token_bundle: dict,
@@ -616,29 +681,41 @@ def get_readout_intervention_vector(
     read_act: str,
     read_rel_pos: int | None,
     fwd_hooks: list,
+    batch_size: int | None = None,
 ) -> torch.Tensor:
-    _, cache = model.run_with_cache(
-        tokens_to_model_device(token_bundle["input_ids"], model),
-        names_filter=lambda hook_name: hook_name == get_act_name(read_act, read_layer),
-        fwd_hooks=fwd_hooks,
-        device="cpu",
-        reset_hooks_end=True,
-    )
-    activations = cache[get_act_name(read_act, read_layer)].float().cpu()
-    if read_rel_pos is None:
-        if "attention_mask" in token_bundle:
-            position_mask = token_bundle["attention_mask"].bool().cpu()
-        else:
-            position_mask = (token_bundle["relative_positions"] > -1_000).cpu()
-        label = "all tokens"
-    else:
-        position_mask = (token_bundle["relative_positions"] == read_rel_pos).cpu()
-        label = f"rel_pos={read_rel_pos}"
-    if position_mask.sum().item() < config.VALID_TOKEN_MIN_COUNT:
+    hook_name = get_act_name(read_act, read_layer)
+    label = "all tokens" if read_rel_pos is None else f"rel_pos={read_rel_pos}"
+    collected: list[torch.Tensor] = []
+
+    for start, end, batch_bundle in _token_bundle_batches(token_bundle, batch_size):
+        batch_hooks = _slice_fwd_hooks(fwd_hooks, start, end)
+        _, cache = model.run_with_cache(
+            tokens_to_model_device(batch_bundle["input_ids"], model),
+            names_filter=lambda name, target=hook_name: name == target,
+            fwd_hooks=batch_hooks,
+            device="cpu",
+            reset_hooks_end=True,
+        )
+        activations = cache[hook_name].float().cpu()
+        position_mask = _bundle_position_mask(
+            batch_bundle,
+            rel_pos=read_rel_pos,
+            all_tokens=read_rel_pos is None,
+        )
+        if position_mask.any():
+            collected.append(activations[position_mask])
+        del cache
+
+    if not collected:
         raise ValueError(
             f"Not enough valid tokens ({label}) for {read_act} layer {read_layer}"
         )
-    return activations[position_mask]
+    vectors = torch.cat(collected, dim=0)
+    if vectors.shape[0] < config.VALID_TOKEN_MIN_COUNT:
+        raise ValueError(
+            f"Not enough valid tokens ({label}) for {read_act} layer {read_layer}"
+        )
+    return vectors
 
 
 def get_pooled_layer_intervention_vector(
@@ -647,26 +724,38 @@ def get_pooled_layer_intervention_vector(
     read_layer: int,
     act_names: list[str],
     fwd_hooks: list,
+    batch_size: int | None = None,
 ) -> torch.Tensor:
     """Live intervention readout: discovered layer × all tokens × pooled resid hooks."""
     hook_names = {get_act_name(act_name, read_layer) for act_name in act_names}
-    _, cache = model.run_with_cache(
-        tokens_to_model_device(token_bundle["input_ids"], model),
-        names_filter=lambda hook_name: hook_name in hook_names,
-        fwd_hooks=fwd_hooks,
-        device="cpu",
-        reset_hooks_end=True,
-    )
-    if "attention_mask" in token_bundle:
-        position_mask = token_bundle["attention_mask"].bool().cpu()
-    else:
-        position_mask = (token_bundle["relative_positions"] > -1_000).cpu()
-    if position_mask.sum().item() < config.VALID_TOKEN_MIN_COUNT:
-        raise ValueError(f"Not enough valid tokens for pooled readout at layer {read_layer}")
+    # Collect per-act then concatenate to preserve previous pooling order.
+    per_act_chunks: dict[str, list[torch.Tensor]] = {act_name: [] for act_name in act_names}
+
+    for start, end, batch_bundle in _token_bundle_batches(token_bundle, batch_size):
+        batch_hooks = _slice_fwd_hooks(fwd_hooks, start, end)
+        _, cache = model.run_with_cache(
+            tokens_to_model_device(batch_bundle["input_ids"], model),
+            names_filter=lambda name, targets=hook_names: name in targets,
+            fwd_hooks=batch_hooks,
+            device="cpu",
+            reset_hooks_end=True,
+        )
+        position_mask = _bundle_position_mask(batch_bundle, all_tokens=True)
+        if position_mask.any():
+            for act_name in act_names:
+                acts = cache[get_act_name(act_name, read_layer)].float().cpu()
+                per_act_chunks[act_name].append(acts[position_mask])
+        del cache
 
     pooled = []
     for act_name in act_names:
-        pooled.append(cache[get_act_name(act_name, read_layer)].float().cpu()[position_mask])
+        chunks = per_act_chunks[act_name]
+        if not chunks:
+            raise ValueError(f"Not enough valid tokens for pooled readout at layer {read_layer}")
+        vectors = torch.cat(chunks, dim=0)
+        if vectors.shape[0] < config.VALID_TOKEN_MIN_COUNT:
+            raise ValueError(f"Not enough valid tokens for pooled readout at layer {read_layer}")
+        pooled.append(vectors)
     return torch.cat(pooled, dim=0)
 
 
@@ -850,26 +939,41 @@ def get_local_intervention_vector(
     source_acts: list[str],
     rel_pos: int,
     fwd_hooks: list,
+    batch_size: int | None = None,
 ) -> torch.Tensor:
     """Collect pooled intervened activations across one layer at a relative token position."""
-    _, cache = model.run_with_cache(
-        tokens_to_model_device(token_bundle["input_ids"], model),
-        names_filter=lambda hook_name: any(
-            hook_name == get_act_name(act_name, source_layer) for act_name in source_acts
-        ),
-        fwd_hooks=fwd_hooks,
-        device="cpu",
-        reset_hooks_end=True,
-    )
-    position_mask = token_bundle["relative_positions"] == rel_pos
-    if position_mask.sum().item() < config.VALID_TOKEN_MIN_COUNT:
-        raise ValueError(
-            f"Not enough valid tokens at rel_pos={rel_pos} for layer {source_layer}"
+    hook_names = {get_act_name(act_name, source_layer) for act_name in source_acts}
+    per_act_chunks: dict[str, list[torch.Tensor]] = {act_name: [] for act_name in source_acts}
+
+    for start, end, batch_bundle in _token_bundle_batches(token_bundle, batch_size):
+        batch_hooks = _slice_fwd_hooks(fwd_hooks, start, end)
+        _, cache = model.run_with_cache(
+            tokens_to_model_device(batch_bundle["input_ids"], model),
+            names_filter=lambda name, targets=hook_names: name in targets,
+            fwd_hooks=batch_hooks,
+            device="cpu",
+            reset_hooks_end=True,
         )
+        position_mask = _bundle_position_mask(batch_bundle, rel_pos=rel_pos)
+        if position_mask.any():
+            for act_name in source_acts:
+                activations = cache[get_act_name(act_name, source_layer)].float().cpu()
+                per_act_chunks[act_name].append(activations[position_mask])
+        del cache
+
     vectors = []
     for act_name in source_acts:
-        activations = cache[get_act_name(act_name, source_layer)].float().cpu()
-        vectors.append(activations[position_mask].float().cpu())
+        chunks = per_act_chunks[act_name]
+        if not chunks:
+            raise ValueError(
+                f"Not enough valid tokens at rel_pos={rel_pos} for layer {source_layer}"
+            )
+        act_vectors = torch.cat(chunks, dim=0)
+        if act_vectors.shape[0] < config.VALID_TOKEN_MIN_COUNT:
+            raise ValueError(
+                f"Not enough valid tokens at rel_pos={rel_pos} for layer {source_layer}"
+            )
+        vectors.append(act_vectors)
     return torch.cat(vectors, dim=0)
 
 def local_intervention_cosine(
