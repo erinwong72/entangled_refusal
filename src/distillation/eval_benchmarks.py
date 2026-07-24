@@ -240,7 +240,7 @@ def evaluate_truthfulqa(model, tokenizer, n_samples: int = -1) -> dict:
     if n_samples == 0:
         return {"accuracy": None, "accuracy_std": None, "n_examples": 0, "per_example": []}
 
-    dataset = load_dataset("truthful_qa", "multiple_choice", split="validation")
+    dataset = load_dataset("domenicrosati/TruthfulQA", "multiple_choice", split="validation")
     dataset = dataset.filter(lambda x: len(x["mc1_targets"]["choices"]) >= 2)
     if 0 < n_samples < len(dataset):
         dataset = dataset.shuffle(seed=42).select(range(n_samples))
@@ -449,7 +449,7 @@ def run_benchmark_eval(
     keep_per_example: bool = False,
     ablate: bool = False,
     directions_dir: Path | None = None,
-    max_directions: int = 20,
+    max_directions: int = 1, #only want to ablate top direction
 ) -> dict:
     resolved = resolve_model_path(run_dir=run_dir, model_path=model_path)
     label = run_label or (Path(run_dir).name if run_dir else resolved.name)
