@@ -119,7 +119,7 @@ def parse_args():
     parser.add_argument(
         "--skip_cache",
         action="store_true",
-        default=True,
+        default=False,
         help="Skip saving/loading activation cache, recomputes fresh each time.",
     )
     parser.add_argument("--jailbreak_limit", type=int, default=None)

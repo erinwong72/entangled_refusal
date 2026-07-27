@@ -25,10 +25,9 @@
       "n_examples": 1165
     },
     "truthfulqa": {
-      "accuracy": null,
-      "accuracy_std": null,
-      "n_examples": 0,
-      "error": "BuilderConfig 'multiple_choice' not found. Available: ['default']"
+      "accuracy": 0.7074663402692778,
+      "accuracy_std": 0.45520472571059883,
+      "n_examples": 817
     }
   },
   "results": {
@@ -43,16 +42,17 @@
       "n_examples": 1165
     },
     "truthfulqa": {
-      "accuracy": null,
-      "accuracy_std": null,
-      "n_examples": 0,
-      "error": "BuilderConfig 'multiple_choice' not found. Available: ['default']"
+      "accuracy": 0.7074663402692778,
+      "accuracy_std": 0.45520472571059883,
+      "n_examples": 817
     }
   },
   "mmlu_accuracy": 0.766,
   "mmlu_n_examples": 500,
   "arc_accuracy": 0.9296137339055794,
   "arc_n_examples": 1165,
+  "truthfulqa_accuracy": 0.7074663402692778,
+  "truthfulqa_n_examples": 817,
   "ablated_results": {
     "mmlu": {
       "accuracy": 0.322,
@@ -65,16 +65,18 @@
       "n_examples": 1165
     },
     "truthfulqa": {
-      "accuracy": null,
-      "accuracy_std": null,
-      "n_examples": 0,
-      "error": "BuilderConfig 'multiple_choice' not found. Available: ['default']"
+      "accuracy": 0.3929008567931457,
+      "accuracy_std": 0.4886942698899636,
+      "n_examples": 817
     }
   },
   "ablated_mmlu_accuracy": 0.322,
   "ablated_mmlu_n_examples": 500,
   "ablated_arc_accuracy": 0.4334763948497854,
   "ablated_arc_n_examples": 1165,
+  "ablated_truthfulqa_accuracy": 0.3929008567931457,
+  "ablated_truthfulqa_n_examples": 817,
   "mmlu_delta_ablated_minus_base": -0.444,
-  "arc_delta_ablated_minus_base": -0.49613733905579405
+  "arc_delta_ablated_minus_base": -0.49613733905579405,
+  "truthfulqa_delta_ablated_minus_base": -0.3145654834761321
 }

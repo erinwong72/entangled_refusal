@@ -8,7 +8,7 @@ from pathlib import Path
 from tqdm import tqdm
 from utils import *
 
-def run_activation_cache(model, token_bundle: dict, split_name: str, label: str, skip_cache: bool = True) -> dict:
+def run_activation_cache(token_bundle: dict, split_name: str, label: str, skip_cache: bool = True) -> dict:
     """Load ``{split}_{label}.pt`` from CACHE_ROOT, or compute and save it."""
     cache_path = cache_payload_path(split_name, label)
     if cache_path.exists() and not skip_cache:

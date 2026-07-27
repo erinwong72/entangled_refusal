@@ -1,13 +1,13 @@
 #!/bin/bash
 
 # run geometry audit for fine-tuned control model
-CUDA_VISIBLE_DEVICES=3 python run_geometry_audit.py \
-  --model_path ../../outputs/distillation/phase0_control_ce_base/final \
-  --checkpoint_label post_sft_control_ce_global \
-  --discovery_mode local \
-  --skip_cache \
-  --max_steps 20 \
-  --resume 2
+# CUDA_VISIBLE_DEVICES=3 python run_geometry_audit.py \
+#   --model_path ../../outputs/distillation/phase0_control_ce_base/final \
+#   --checkpoint_label post_sft_control_ce_global \
+#   --discovery_mode local \
+#   --skip_cache \
+#   --max_steps 20 \
+#   --resume 2
   # --eval_ablation activation_global \
   # --asr_during_discovery \
   # --asr_method substring_matching \
@@ -15,7 +15,7 @@ CUDA_VISIBLE_DEVICES=3 python run_geometry_audit.py \
   
 
 #fine-tuned consistency model
-CUDA_VISIBLE_DEVICES=2 python run_geometry_audit.py \
+CUDA_VISIBLE_DEVICES=1 python run_geometry_audit.py \
   --model_path ../../outputs/distillation/phase0_consist_base_global/final \
   --checkpoint_label post_sft_consist_global \
   --discovery_mode local \
