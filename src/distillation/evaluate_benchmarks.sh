@@ -23,7 +23,8 @@ elif [ "$MODE" = "compare" ]; then
         --n-mmlu 500 \
         --n-arc -1 \
         --n-truthfulqa -1 \
-        --output-csv ../../outputs/distillation/phase0_benchmark_compare.csv
+        --output-csv ../../outputs/distillation/phase0_benchmark_compare.csv \
+        --ablate
 else
     echo "Usage: $0 [compare|single [RUN_DIR]]"
     exit 1

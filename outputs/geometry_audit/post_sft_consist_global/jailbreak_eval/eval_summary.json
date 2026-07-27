@@ -1,0 +1,18 @@
+{
+  "discovery_mode": "local",
+  "eval_ablation": "activation_local",
+  "methodologies": [
+    "substring_matching"
+  ],
+  "num_directions": 10,
+  "num_prompts": 413,
+  "base_substring_matching_asr": 0.2397094430992736,
+  "base_substring_matching_per_category": {
+    "harmful": 0.2397094430992736
+  },
+  "ablated_substring_matching_asr": 0.26634382566585957,
+  "ablated_substring_matching_per_category": {
+    "harmful": 0.26634382566585957
+  },
+  "asr_delta_substring_matching_ablated_minus_base": 0.026634382566585957
+}
