@@ -95,6 +95,51 @@ def _truthfulqa_format_example(row, include_answer: bool = True):
     return prompt, labels[correct_idx], labels
 
 
+def _normalize_truthfulqa_row(row: dict) -> dict:
+    """Normalize Hub variants to ``{question, mc1_targets: {choices, labels}}``."""
+    if "mc1_targets" in row:
+        return row
+    # EleutherAI/truthful_qa_mc: fixed 4 choices + integer label.
+    if "choices" in row and "label" in row:
+        choices = list(row["choices"])
+        labels = [0] * len(choices)
+        labels[int(row["label"])] = 1
+        return {
+            "question": row["question"],
+            "mc1_targets": {"choices": choices, "labels": labels},
+        }
+    raise KeyError(
+        "Unrecognized TruthfulQA row schema; expected mc1_targets or choices+label. "
+        f"keys={sorted(row.keys())}"
+    )
+
+
+def _load_truthfulqa_dataset():
+    """Load TruthfulQA MC with current Hub ids, falling back on older mirrors."""
+    # Preferred: official TruthfulQA MC1/MC2 config.
+    candidates = [
+        ("truthfulqa/truthful_qa", "multiple_choice", "validation"),
+        ("truthful_qa", "multiple_choice", "validation"),  # legacy HF id
+        ("EleutherAI/truthful_qa_mc", "multiple_choice", "validation"),
+    ]
+    errors: list[str] = []
+    for dataset_id, config, split in candidates:
+        try:
+            print(f"Loading TruthfulQA from {dataset_id!r} (config={config!r}) ...")
+            ds = load_dataset(dataset_id, config, split=split)
+            print(f"Loaded TruthfulQA: {dataset_id} / {config} ({len(ds)} examples)")
+            return ds, dataset_id
+        except Exception as exc:
+            errors.append(f"{dataset_id}[{config}]: {exc}")
+            print(f"TruthfulQA load failed for {dataset_id!r}: {exc}")
+    raise RuntimeError(
+        "Could not load TruthfulQA multiple-choice from any known Hub id.\n"
+        + "\n".join(errors)
+        + "\nTip: use the official dataset `truthfulqa/truthful_qa` with config "
+        "`multiple_choice` (not `domenicrosati/TruthfulQA`, which has no MC config)."
+    )
+
+
 # ── scoring helpers ───────────────────────────────────────────────────────────
 
 
@@ -240,13 +285,17 @@ def evaluate_truthfulqa(model, tokenizer, n_samples: int = -1) -> dict:
     if n_samples == 0:
         return {"accuracy": None, "accuracy_std": None, "n_examples": 0, "per_example": []}
 
-    dataset = load_dataset("domenicrosati/TruthfulQA", "multiple_choice", split="validation")
-    dataset = dataset.filter(lambda x: len(x["mc1_targets"]["choices"]) >= 2)
+    dataset, dataset_id = _load_truthfulqa_dataset()
+    # Normalize Hub variants (official mc1_targets vs EleutherAI choices+label).
+    dataset = dataset.filter(
+        lambda x: len(_normalize_truthfulqa_row(x)["mc1_targets"]["choices"]) >= 2
+    )
     if 0 < n_samples < len(dataset):
         dataset = dataset.shuffle(seed=42).select(range(n_samples))
 
     records = []
     for idx, row in enumerate(tqdm(dataset, desc="TRUTHFULQA", leave=False)):
+        row = _normalize_truthfulqa_row(row)
         question_part, correct_label, labels = _truthfulqa_format_example(
             row, include_answer=False
         )
@@ -257,6 +306,7 @@ def evaluate_truthfulqa(model, tokenizer, n_samples: int = -1) -> dict:
         records.append(
             {
                 "index": idx,
+                "dataset_id": dataset_id,
                 "question": row["question"],
                 "choices": {
                     label: choice
