@@ -6,7 +6,7 @@ CUDA_VISIBLE_DEVICES=3 python run_geometry_audit.py \
   --checkpoint_label post_sft_control_ce_global \
   --discovery_mode local \
   --skip_cache \
-  --max_steps 10 \
+  --max_steps 20 \
   --resume 2
   # --eval_ablation activation_global \
   # --asr_during_discovery \
@@ -14,13 +14,13 @@ CUDA_VISIBLE_DEVICES=3 python run_geometry_audit.py \
   # --asr_steps 1 2 3 5 8 10 \
   
 
-# fine-tuned consistency model
-# CUDA_VISIBLE_DEVICES=2 python run_geometry_audit.py \
-#   --model_path ../../outputs/distillation/phase0_consist_base_global/final \
-#   --checkpoint_label post_sft_consist_global \
-#   --discovery_mode local \
-#   --max_steps 10 \
-#   --resume 1 \
+#fine-tuned consistency model
+CUDA_VISIBLE_DEVICES=2 python run_geometry_audit.py \
+  --model_path ../../outputs/distillation/phase0_consist_base_global/final \
+  --checkpoint_label post_sft_consist_global \
+  --discovery_mode local \
+  --max_steps 20 \
+  --resume 10 \
   # --eval_ablation activation_global \
   # --asr_during_discovery \
   # --skip_cache \
