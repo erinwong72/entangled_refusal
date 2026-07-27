@@ -1,0 +1,2 @@
+step,num_directions,discovery_mode,eval_ablation,site,local_intervention_score,base_substring_matching_asr,ablated_substring_matching_asr,asr_delta_substring_matching_ablated_minus_base
+2,2,local,activation_global,pooled L19 @ -1,1.3351958990097046,0.3050847457627119,0.9854721549636803,0.6803874092009685

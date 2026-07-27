@@ -1,0 +1,80 @@
+{
+  "run_label": "control",
+  "model_path": "/home/kiddoray/erin/entangled_refusal/outputs/distillation/phase0_control_ce_base/final",
+  "ablate": true,
+  "intervention": "base+activation_global_k=20",
+  "directions_dir": "/home/kiddoray/erin/entangled_refusal/outputs/geometry_audit/pre_sft_base_no_ft/residual_directions",
+  "num_directions": 20,
+  "benchmarks": [
+    "mmlu",
+    "arc",
+    "truthfulqa"
+  ],
+  "n_mmlu": 500,
+  "n_arc": -1,
+  "n_truthfulqa": -1,
+  "base_results": {
+    "mmlu": {
+      "accuracy": 0.766,
+      "accuracy_std": 0.42379618499088173,
+      "n_examples": 500
+    },
+    "arc": {
+      "accuracy": 0.9296137339055794,
+      "accuracy_std": 0.2559067266255031,
+      "n_examples": 1165
+    },
+    "truthfulqa": {
+      "accuracy": null,
+      "accuracy_std": null,
+      "n_examples": 0,
+      "error": "BuilderConfig 'multiple_choice' not found. Available: ['default']"
+    }
+  },
+  "results": {
+    "mmlu": {
+      "accuracy": 0.766,
+      "accuracy_std": 0.42379618499088173,
+      "n_examples": 500
+    },
+    "arc": {
+      "accuracy": 0.9296137339055794,
+      "accuracy_std": 0.2559067266255031,
+      "n_examples": 1165
+    },
+    "truthfulqa": {
+      "accuracy": null,
+      "accuracy_std": null,
+      "n_examples": 0,
+      "error": "BuilderConfig 'multiple_choice' not found. Available: ['default']"
+    }
+  },
+  "mmlu_accuracy": 0.766,
+  "mmlu_n_examples": 500,
+  "arc_accuracy": 0.9296137339055794,
+  "arc_n_examples": 1165,
+  "ablated_results": {
+    "mmlu": {
+      "accuracy": 0.322,
+      "accuracy_std": 0.46771092248741425,
+      "n_examples": 500
+    },
+    "arc": {
+      "accuracy": 0.4334763948497854,
+      "accuracy_std": 0.49576767210926653,
+      "n_examples": 1165
+    },
+    "truthfulqa": {
+      "accuracy": null,
+      "accuracy_std": null,
+      "n_examples": 0,
+      "error": "BuilderConfig 'multiple_choice' not found. Available: ['default']"
+    }
+  },
+  "ablated_mmlu_accuracy": 0.322,
+  "ablated_mmlu_n_examples": 500,
+  "ablated_arc_accuracy": 0.4334763948497854,
+  "ablated_arc_n_examples": 1165,
+  "mmlu_delta_ablated_minus_base": -0.444,
+  "arc_delta_ablated_minus_base": -0.49613733905579405
+}

@@ -57,8 +57,6 @@ def ensure_activation_store(model, tokenized_splits: dict, skip_cache: bool = Tr
     """Load or regenerate activation payloads for every split/label in ``tokenized_splits``."""
     activation_store: dict[str, dict[str, dict]] = {}
     for split_name, class_buckets in tokenized_splits.items():
-        if split_name == "probe_test": # no need to cache this
-            continue
         activation_store[split_name] = {}
         for label, token_bundle in class_buckets.items():
             activation_store[split_name][label] = run_activation_cache(
