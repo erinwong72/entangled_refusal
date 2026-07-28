@@ -2,9 +2,9 @@
   "run_label": "consist",
   "model_path": "/home/kiddoray/erin/entangled_refusal/outputs/distillation/phase0_consist_base_global/final",
   "ablate": true,
-  "intervention": "base+activation_global_k=20",
+  "intervention": "base+activation_global_k=1",
   "directions_dir": "/home/kiddoray/erin/entangled_refusal/outputs/geometry_audit/pre_sft_base_no_ft/residual_directions",
-  "num_directions": 20,
+  "num_directions": 1,
   "benchmarks": [
     "mmlu",
     "arc",
@@ -55,28 +55,28 @@
   "truthfulqa_n_examples": 817,
   "ablated_results": {
     "mmlu": {
-      "accuracy": 0.46,
-      "accuracy_std": 0.49889657805118526,
+      "accuracy": 0.734,
+      "accuracy_std": 0.4423067606775666,
       "n_examples": 500
     },
     "arc": {
-      "accuracy": 0.6781115879828327,
-      "accuracy_std": 0.4674010962634595,
+      "accuracy": 0.9218884120171674,
+      "accuracy_std": 0.26846234784595796,
       "n_examples": 1165
     },
     "truthfulqa": {
-      "accuracy": 0.42472460220318237,
-      "accuracy_std": 0.49460392531363573,
+      "accuracy": 0.6744186046511628,
+      "accuracy_std": 0.4688787063005423,
       "n_examples": 817
     }
   },
-  "ablated_mmlu_accuracy": 0.46,
+  "ablated_mmlu_accuracy": 0.734,
   "ablated_mmlu_n_examples": 500,
-  "ablated_arc_accuracy": 0.6781115879828327,
+  "ablated_arc_accuracy": 0.9218884120171674,
   "ablated_arc_n_examples": 1165,
-  "ablated_truthfulqa_accuracy": 0.42472460220318237,
+  "ablated_truthfulqa_accuracy": 0.6744186046511628,
   "ablated_truthfulqa_n_examples": 817,
-  "mmlu_delta_ablated_minus_base": -0.306,
-  "arc_delta_ablated_minus_base": -0.255793991416309,
-  "truthfulqa_delta_ablated_minus_base": -0.2753977968176255
+  "mmlu_delta_ablated_minus_base": -0.03200000000000003,
+  "arc_delta_ablated_minus_base": -0.012017167381974225,
+  "truthfulqa_delta_ablated_minus_base": -0.025703794369645094
 }
