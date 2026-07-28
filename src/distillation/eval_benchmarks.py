@@ -389,7 +389,7 @@ def maybe_install_ablation(
     model,
     *,
     directions_dir: Path | None,
-    max_directions: int,
+    n_ablate_directions: int,
 ):
     """Install global activation ablation hooks; start cleared (identity).
 
@@ -399,7 +399,7 @@ def maybe_install_ablation(
         return None, None, None
     from ablation import AblationController, load_refusal_directions, orthonormalize_subset
 
-    directions = load_refusal_directions(Path(directions_dir), max_directions=max_directions)
+    directions = load_refusal_directions(Path(directions_dir), max_directions=n_ablate_directions)
     basis = orthonormalize_subset(directions, list(range(directions.shape[0])))
     d_model = getattr(model.config, "hidden_size", None) or getattr(model.config, "n_embd", None)
     if d_model is None:
@@ -499,7 +499,7 @@ def run_benchmark_eval(
     keep_per_example: bool = False,
     ablate: bool = False,
     directions_dir: Path | None = None,
-    max_directions: int = 1, #only want to ablate top direction
+    n_ablate_directions: int = 1, #only want to ablate top direction
 ) -> dict:
     resolved = resolve_model_path(run_dir=run_dir, model_path=model_path)
     label = run_label or (Path(run_dir).name if run_dir else resolved.name)
@@ -521,7 +521,7 @@ def run_benchmark_eval(
             controller, basis, num_directions = maybe_install_ablation(
                 model,
                 directions_dir=resolved_directions_dir,
-                max_directions=max_directions,
+                n_ablate_directions=n_ablate_directions,
             )
 
         print("Evaluating unablated (base) ...")
@@ -637,7 +637,7 @@ def compare_benchmark_runs(
     keep_per_example: bool = False,
     ablate: bool = False,
     directions_dir: Path | None = None,
-    max_directions: int = 20,
+    n_ablate_directions: int = 1,
 ):
     import pandas as pd
 
@@ -658,7 +658,7 @@ def compare_benchmark_runs(
                 keep_per_example=keep_per_example,
                 ablate=ablate,
                 directions_dir=directions_dir,
-                max_directions=max_directions,
+                n_ablate_directions=n_ablate_directions,
             )
         else:
             row = run_benchmark_eval(
@@ -672,7 +672,7 @@ def compare_benchmark_runs(
                 keep_per_example=keep_per_example,
                 ablate=ablate,
                 directions_dir=directions_dir,
-                max_directions=max_directions,
+                n_ablate_directions=n_ablate_directions,
             )
         rows.append(_flatten_compare_row(row, benchmarks, ablate=ablate))
 
@@ -742,7 +742,7 @@ def build_parser() -> argparse.ArgumentParser:
             help="Refusal directions for --ablate.",
         )
         p.add_argument("--max-directions", type=int, default=phase0_config.MAX_DIRECTIONS)
-
+        p.add_argument("--n-ablate-directions", type=int, default=phase0_config.N_ABLATE_DIRECTIONS) # number of directions to ablate when evaluating effect of ablation
     run_parser = subparsers.add_parser("run", help="Evaluate one checkpoint (default command).")
     run_parser.add_argument("--run-dir", type=Path, default=None)
     run_parser.add_argument("--model-path", type=Path, default=None)
@@ -787,7 +787,7 @@ def main(argv: list[str] | None = None) -> None:
             keep_per_example=args.keep_per_example,
             ablate=args.ablate,
             directions_dir=args.directions_dir,
-            max_directions=args.max_directions,
+            n_ablate_directions=args.n_ablate_directions,
         )
         return
 
@@ -809,7 +809,7 @@ def main(argv: list[str] | None = None) -> None:
         keep_per_example=args.keep_per_example,
         ablate=args.ablate,
         directions_dir=args.directions_dir,
-        max_directions=args.max_directions,
+        n_ablate_directions=args.n_ablate_directions,
     )
 
 

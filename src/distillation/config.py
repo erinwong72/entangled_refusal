@@ -40,6 +40,7 @@ DIRECTIONS_DIR = (
     ROOT / "outputs" / "geometry_audit" / "pre_sft_base_no_ft" / "residual_directions"
 )
 MAX_DIRECTIONS = 20
+N_ABLATE_DIRECTIONS = 1 # randomly sample from 20 but only ablate one when evaluating
 CONSISTENCY_WEIGHT = 0.0  # set >0 (e.g. 0.2) to enable
 SUBSET_MIN_SIZE = 1
 SUBSET_MAX_SIZE = 2  # for now max sample 2 directions # 0 → use all loaded directions as max
