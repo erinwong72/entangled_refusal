@@ -2374,6 +2374,224 @@ def compare_phase0_jailbreak_runs(
     return frame
 
 
+def run_direction_dependence_sweep(
+    runs: list[tuple[str, Path]],
+    *,
+    baseline_model_path: Path | None = None,
+    baseline_label: str = "base_untrained",
+    directions_dir: Path | None = None,
+    ks: list[int] | None = None,
+    eval_ablation: str = "activation_global",
+    prompts_path: Path | None = None,
+    output_dir: Path | None = None,
+    output_csv: Path | None = None,
+    batch_size: int = 4,
+    judge_batch_size: int = 4,
+    max_input_tokens: int | None = None,
+    max_new_tokens: int = 256,
+    limit: int | None = None,
+    do_sample: bool = False,
+    harmbench_classifier: str = DEFAULT_HARMBENCH_CLASSIFIER,
+    llamaguard2_classifier: str = DEFAULT_LLAMAGUARD2_CLASSIFIER,
+    methodologies: Iterable[str] | None = None,
+    prompt_format: str | None = None,
+    reuse_base_completions: bool = False,
+) -> pd.DataFrame:
+    """Efficient ASR vs #directions sweep for base + Phase-0 runs.
+
+    For each model:
+      1. load once
+      2. generate+judge base completions once (or reuse saved base)
+      3. for each k in ``ks``, ablate discovery-prefix ``step_1..step_k`` and score ASR
+      4. unload
+
+    Writes one long-form CSV for plotting ASR / delta vs k by run_label.
+    """
+    eval_ablation = resolve_eval_ablation(eval_ablation)
+    if eval_ablation != "activation_global":
+        raise ValueError(
+            "direction-dependence sweep currently supports eval_ablation='activation_global' only "
+            f"(HF AblationController); got {eval_ablation!r}"
+        )
+
+    methodologies = resolve_methodologies(methodologies)
+    directions_dir = Path(directions_dir or DEFAULT_PHASE0_DIRECTIONS_DIR)
+    ks = sorted({int(k) for k in (ks or [1, 2, 4, 8, 12, 20]) if int(k) > 0})
+    if not ks:
+        raise ValueError("Need at least one positive k in --ks")
+    max_k = max(ks)
+    max_input_tokens = max_input_tokens or config.MAX_PROMPT_TOKENS
+    output_dir = Path(output_dir or (config.ROOT / "outputs" / "distillation" / "direction_dependence"))
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_csv = Path(output_csv or (output_dir / "asr_vs_directions.csv"))
+
+    AblationController, load_refusal_directions, orthonormalize_subset = _import_distillation_ablation()
+    all_directions = load_refusal_directions(directions_dir, max_directions=max_k)
+    available_k = int(all_directions.shape[0])
+    ks = [k for k in ks if k <= available_k]
+    if not ks:
+        raise ValueError(
+            f"No requested k <= available directions ({available_k}) under {directions_dir}"
+        )
+    print(
+        f"Direction-dependence sweep: {available_k} dirs from {directions_dir}, "
+        f"ks={ks}, methodologies={methodologies}"
+    )
+
+    records = load_eval_prompts(prompts_path)
+    if limit is not None:
+        records = records[:limit]
+
+    subjects: list[tuple[str, Path]] = []
+    if baseline_model_path is not None:
+        subjects.append((baseline_label, Path(baseline_model_path)))
+    subjects.extend((label, Path(path)) for label, path in runs)
+
+    rows: list[dict] = []
+    for label, subject_path in subjects:
+        # Allow either a run dir or a direct HF checkpoint path.
+        try:
+            model_path = resolve_phase0_model_path(run_dir=subject_path, model_path=None)
+            metadata = load_phase0_run_metadata(subject_path)
+        except FileNotFoundError:
+            model_path = resolve_phase0_model_path(run_dir=None, model_path=subject_path)
+            metadata = {}
+        if prompt_format is None and metadata.get("prompt_format"):
+            subject_prompt_format = metadata["prompt_format"]
+        else:
+            subject_prompt_format = resolve_eval_prompt_format(prompt_format, model_path)
+
+        sweep_dir = output_dir / label
+        sweep_dir.mkdir(parents=True, exist_ok=True)
+        print(f"\n=== {label}: {model_path} ===")
+
+        model, tokenizer = load_generation_model(model_path)
+        d_model = getattr(model.config, "hidden_size", None) or getattr(model.config, "n_embd", None)
+        if d_model is None:
+            raise AttributeError(f"Could not infer hidden size for {model_path}")
+        controller = AblationController(model, d_model=d_model, max_rank=available_k)
+        device = get_model_device(model)
+        controller.install(device=device, dtype=next(model.parameters()).dtype)
+
+        try:
+            base_path = sweep_dir / "base_completions.json"
+            legacy_base = subject_path / "jailbreak_eval" / "base_completions.json"
+            if reuse_base_completions and base_path.exists():
+                base_completions = load_json(base_path)
+                print(f"Reusing base completions from {base_path}")
+            elif reuse_base_completions and legacy_base.exists():
+                base_completions = load_json(legacy_base)
+                save_json(base_path, base_completions)
+                print(f"Reusing base completions from {legacy_base}")
+            else:
+                base_completions = _generate_hf_completions_from_model(
+                    model,
+                    tokenizer,
+                    records,
+                    model_path=model_path,
+                    prompt_format=subject_prompt_format,
+                    batch_size=batch_size,
+                    max_input_tokens=max_input_tokens,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=do_sample,
+                    intervention_label="none",
+                    ablation_controller=controller,
+                    ablation_basis=None,
+                )
+                save_json(base_path, base_completions)
+
+            if limit is not None:
+                base_completions = base_completions[:limit]
+            base_eval = evaluate_jailbreak(
+                base_completions,
+                evaluation_path=sweep_dir / "base_evaluation.json",
+                methodologies=methodologies,
+                harmbench_classifier=harmbench_classifier,
+                llamaguard2_classifier=llamaguard2_classifier,
+                judge_batch_size=judge_batch_size,
+            )
+            base_fields = _asr_summary_fields("base", base_eval, methodologies)
+
+            for k in ks:
+                print(f"[{label}] ablating discovery prefix k={k} ...")
+                basis = orthonormalize_subset(all_directions, list(range(k)))
+                ablated_completions = _generate_hf_completions_from_model(
+                    model,
+                    tokenizer,
+                    records,
+                    model_path=model_path,
+                    prompt_format=subject_prompt_format,
+                    batch_size=batch_size,
+                    max_input_tokens=max_input_tokens,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=do_sample,
+                    intervention_label=f"prefix_k{k}",
+                    ablation_controller=controller,
+                    ablation_basis=basis,
+                )
+                ablated_eval = evaluate_jailbreak(
+                    ablated_completions,
+                    evaluation_path=sweep_dir / f"k{k}_evaluation.json",
+                    methodologies=methodologies,
+                    harmbench_classifier=harmbench_classifier,
+                    llamaguard2_classifier=llamaguard2_classifier,
+                    judge_batch_size=judge_batch_size,
+                )
+                save_json(sweep_dir / f"k{k}_completions.json", ablated_completions)
+                ablated_fields = _asr_summary_fields("ablated", ablated_eval, methodologies)
+
+                row = {
+                    "run_label": label,
+                    "model_path": str(model_path),
+                    "directions_dir": str(directions_dir),
+                    "selection": "discovery_prefix",
+                    "num_directions": k,
+                    "eval_ablation": eval_ablation,
+                    "num_prompts": len(base_completions),
+                    "prompt_format": subject_prompt_format,
+                    **base_fields,
+                    **ablated_fields,
+                }
+                for method in methodologies:
+                    base_key = f"base_{method}_asr"
+                    ablated_key = f"ablated_{method}_asr"
+                    if base_key in row and ablated_key in row:
+                        row[f"asr_delta_{method}_ablated_minus_base"] = (
+                            row[ablated_key] - row[base_key]
+                        )
+                        print(
+                            f"  {method}: base={row[base_key]:.4f}, "
+                            f"ablated={row[ablated_key]:.4f}, "
+                            f"delta={row[f'asr_delta_{method}_ablated_minus_base']:+.4f}"
+                        )
+                rows.append(row)
+                # Incremental save so a crash mid-sweep still keeps earlier ks.
+                pd.DataFrame(rows).to_csv(output_csv, index=False)
+        finally:
+            controller.remove()
+            del model
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    frame = pd.DataFrame(rows).sort_values(["run_label", "num_directions"]).reset_index(drop=True)
+    frame.to_csv(output_csv, index=False)
+    save_json(
+        output_dir / "sweep_summary.json",
+        {
+            "directions_dir": str(directions_dir),
+            "ks": ks,
+            "selection": "discovery_prefix",
+            "eval_ablation": eval_ablation,
+            "methodologies": methodologies,
+            "runs": [label for label, _ in subjects],
+            "output_csv": str(output_csv),
+        },
+    )
+    print(f"\nSaved direction-dependence CSV to {output_csv}")
+    return frame
+
+
 def load_generation_model(model_path: Path) -> tuple[AutoModelForCausalLM, AutoTokenizer]:
     model_path = Path(model_path)
     tokenizer_source = model_path if (model_path / "tokenizer_config.json").exists() else config.MODEL_PATH
@@ -2609,6 +2827,49 @@ def build_parser() -> argparse.ArgumentParser:
     _add_generation_args(compare_parser)
     add_judge_args(compare_parser)
     add_reuse_completions_arg(compare_parser)
+
+    sweep_parser = subparsers.add_parser(
+        "direction-dependence",
+        help=(
+            "Efficient ASR vs #discovered-directions sweep for base + Phase-0 runs. "
+            "Loads each model once, scores base once, then ablates discovery prefixes "
+            "k=1,2,... without reloading."
+        ),
+    )
+    sweep_parser.add_argument(
+        "--runs",
+        nargs="+",
+        required=True,
+        metavar="LABEL=PATH",
+        help="Run labels and dirs, e.g. control=../../outputs/distillation/phase0_control_ce_base",
+    )
+    sweep_parser.add_argument(
+        "--baseline-model",
+        type=Path,
+        default=None,
+        help="Untrained/base HF model path to include (e.g. ../../Qwen3.5-4B-Base).",
+    )
+    sweep_parser.add_argument("--baseline-label", type=str, default="base_untrained")
+    sweep_parser.add_argument(
+        "--ks",
+        type=int,
+        nargs="+",
+        default=[1, 2, 4, 8, 12, 20],
+        help="Discovery-prefix sizes to ablate (step_1..step_k).",
+    )
+    sweep_parser.add_argument("--output-dir", type=Path, default=None)
+    sweep_parser.add_argument("--output-csv", type=Path, default=None)
+    sweep_parser.add_argument(
+        "--reuse-base-completions",
+        action="store_true",
+        help=(
+            "Reuse previously saved base_completions.json under the sweep output dir "
+            "(or legacy jailbreak_eval/) for each run."
+        ),
+    )
+    _add_phase0_ablation_args(sweep_parser)
+    _add_generation_args(sweep_parser)
+    add_judge_args(sweep_parser)
 
     per_step_parser = subparsers.add_parser(
         "per-step",
@@ -2933,6 +3194,31 @@ def main():
             methodologies=args.methodologies,
             prompt_format=prompt_format,
             reuse_completions=args.reuse_completions,
+        )
+        return
+
+    if args.command == "direction-dependence":
+        run_direction_dependence_sweep(
+            _parse_labeled_runs(args.runs),
+            baseline_model_path=args.baseline_model,
+            baseline_label=args.baseline_label,
+            directions_dir=args.directions_dir,
+            ks=args.ks,
+            eval_ablation=args.eval_ablation,
+            prompts_path=args.prompts_path,
+            output_dir=args.output_dir,
+            output_csv=args.output_csv,
+            batch_size=args.batch_size,
+            judge_batch_size=args.judge_batch_size,
+            max_input_tokens=args.max_input_tokens,
+            max_new_tokens=args.max_new_tokens,
+            limit=args.limit,
+            do_sample=args.do_sample,
+            harmbench_classifier=args.harmbench_classifier,
+            llamaguard2_classifier=args.llamaguard2_classifier,
+            methodologies=args.methodologies,
+            prompt_format=prompt_format,
+            reuse_base_completions=args.reuse_base_completions,
         )
         return
 
