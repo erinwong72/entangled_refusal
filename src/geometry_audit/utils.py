@@ -330,7 +330,8 @@ def get_act_idx(cache_payload: dict, act_name: str, layer: int) -> torch.Tensor:
     return cache_payload["cache"][get_act_name(act_name, layer)]
 
 def cache_payload_path(split_name: str, label: str) -> Path:
-    model_name = Path(config.MODEL_PATH).name.replace(os.sep, "_")
+    # format of the path is ~/erin/entangled_refusal/outputs/distillation/{model_name}/final
+    model_name = Path(config.MODEL_PATH).parent.name
     return config.CACHE_ROOT / f"{split_name}_{label}_{model_name}.pt"
 
 def save_tensor_payload(payload: dict, filename: str) -> Path:
