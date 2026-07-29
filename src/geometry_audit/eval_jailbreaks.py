@@ -2884,6 +2884,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional untrained/base HF model to include in the comparison table.",
     )
     compare_parser.add_argument("--baseline-label", type=str, default="baseline")
+    compare_parser.add_argument(
+        "--baseline-directions-dir",
+        type=Path,
+        default=None,
+        help="Baseline directions dir to ablate (e.g. ../../outputs/geometry_audit/pre_sft_base_no_ft/residual_directions).",
+    )
+    compare_parser.add_argument(
+        "--directions-dirs",
+        nargs="+",
+        required=True,
+        metavar="LABEL=PATH",
+        help="Run labels and dirs, e.g. control=../../outputs/geometry_audit/phase0_control_ce_global/residual_directions",
+    )
     compare_parser.add_argument("--output-dir", type=Path, default=None)
     compare_parser.add_argument("--output-csv", type=Path, default=None)
     _add_phase0_ablation_args(compare_parser)
@@ -3152,6 +3165,8 @@ def main():
             _parse_labeled_runs(args.runs),
             baseline_model_path=args.baseline_model,
             baseline_label=args.baseline_label,
+            baseline_directions_dir=args.baseline_directions_dir,
+            directions_dirs=args.directions_dirs,
             prompts_path=args.prompts_path,
             output_dir=args.output_dir,
             output_csv=args.output_csv,
