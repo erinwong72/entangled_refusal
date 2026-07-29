@@ -25,12 +25,12 @@ PROBE_SPLIT_FRACTIONS = {
 MAX_EXAMPLES_PER_CLASS = {
     "probe_train": 128,
     "probe_valid": 128,
-    "probe_test": 128,
+    "probe_test": 16, #128 # for fast discovery, use 16 for each class
 }
-BATCH_SIZE = 16
+BATCH_SIZE = 32 #16
 MAX_PROMPT_TOKENS = 512
 VALID_TOKEN_MIN_COUNT = 12
-NUM_BOOTSTRAPS = 8
+NUM_BOOTSTRAPS = 4 #8
 BOOTSTRAP_SAMPLE_FRACTION = 0.80
 TOP_LAYER_FRACTION = 0.10
 TOP_K_CANDIDATES = 3 # was 5, but too slow to run

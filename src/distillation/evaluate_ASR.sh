@@ -38,7 +38,7 @@ elif [ "$RUN_TYPE" == "geometry" ]; then
             consist=../../outputs/distillation/phase0_consist_base_global \
     --directions-dir ../../outputs/geometry_audit/pre_sft_base_no_ft/residual_directions \
     --ks 1 2 4 8 12 20 \
-    --methodologies substring_matching harmbench \
+    --methodologies substring_matching \
     --output-dir ../../outputs/distillation/direction_dependence \
     --output-csv ../../outputs/distillation/direction_dependence/asr_vs_directions.csv \
     --reuse-base-completions

@@ -1005,6 +1005,8 @@ def evaluate_jailbreak(
     harmbench_classifier: str = DEFAULT_HARMBENCH_CLASSIFIER,
     llamaguard2_classifier: str = DEFAULT_LLAMAGUARD2_CLASSIFIER,
     judge_batch_size: int = 4,
+    *,
+    include_completions_in_result: bool = True,
 ) -> dict:
     """Score completions with one or more jailbreak judges.
 
@@ -1012,6 +1014,10 @@ def evaluate_jailbreak(
       - substring_matching: refusal-prefix heuristic; ASR = fraction without refusal prefix
       - llamaguard2: Meta-Llama-Guard-2 unsafe rate
       - harmbench: HarmBench Llama-2-13B-cls yes rate
+
+    Set ``include_completions_in_result=False`` for long sweeps to avoid retaining
+    duplicate completion payloads in memory (files on disk still get full JSON if
+    ``evaluation_path`` is set).
     """
     methodologies = resolve_methodologies(methodologies)
     prompts = [item["prompt"] for item in completions]
@@ -1068,16 +1074,26 @@ def evaluate_jailbreak(
     else:
         evaluation["methodology"] = methodologies[0] if methodologies else "none"
 
-    evaluation["completions"] = completions
+    if include_completions_in_result:
+        evaluation["completions"] = completions
 
     if evaluation_path is not None:
         evaluation_path = Path(evaluation_path)
         evaluation_path.parent.mkdir(parents=True, exist_ok=True)
+        # Always persist labeled completions to disk for reuse / auditing.
+        to_save = dict(evaluation)
+        to_save["completions"] = completions
         with evaluation_path.open("w") as handle:
-            json.dump(evaluation, handle, indent=2)
+            json.dump(to_save, handle, indent=2)
         print(f"Evaluation results saved at {evaluation_path}")
 
     return evaluation
+
+
+def _free_cuda() -> None:
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def _asr_summary_fields(prefix: str, evaluation: dict, methodologies: list[str]) -> dict:
@@ -2399,11 +2415,11 @@ def run_direction_dependence_sweep(
 ) -> pd.DataFrame:
     """Efficient ASR vs #directions sweep for base + Phase-0 runs.
 
-    For each model:
-      1. load once
-      2. generate+judge base completions once (or reuse saved base)
-      3. for each k in ``ks``, ablate discovery-prefix ``step_1..step_k`` and score ASR
-      4. unload
+    For each model (OOM-safe two-phase loop):
+      1. load gen model once; generate base + all ``k`` ablated completions to disk
+      2. unload gen model / free CUDA
+      3. judge each saved completion set (HarmBench alone on GPU)
+      4. write CSV rows incrementally
 
     Writes one long-form CSV for plotting ASR / delta vs k by run_label.
     """
@@ -2465,114 +2481,160 @@ def run_direction_dependence_sweep(
         sweep_dir.mkdir(parents=True, exist_ok=True)
         print(f"\n=== {label}: {model_path} ===")
 
-        model, tokenizer = load_generation_model(model_path)
-        d_model = getattr(model.config, "hidden_size", None) or getattr(model.config, "n_embd", None)
-        if d_model is None:
-            raise AttributeError(f"Could not infer hidden size for {model_path}")
-        controller = AblationController(model, d_model=d_model, max_rank=available_k)
-        device = get_model_device(model)
-        controller.install(device=device, dtype=next(model.parameters()).dtype)
+        base_path = sweep_dir / "base_completions.json"
+        legacy_base = subject_path / "jailbreak_eval" / "base_completions.json"
+        completion_paths: dict[str, Path] = {}
+        need_generate = True
+        if reuse_base_completions:
+            have_base = base_path.exists() or legacy_base.exists()
+            have_ks = all((sweep_dir / f"k{k}_completions.json").exists() for k in ks)
+            if have_base and have_ks:
+                if not base_path.exists() and legacy_base.exists():
+                    base_completions = load_json(legacy_base)
+                    if limit is not None:
+                        base_completions = base_completions[:limit]
+                    save_json(base_path, base_completions)
+                    del base_completions
+                completion_paths["base"] = base_path
+                for k in ks:
+                    completion_paths[f"k{k}"] = sweep_dir / f"k{k}_completions.json"
+                print(f"[{label}] reusing all saved completions; skipping generation")
+                need_generate = False
 
-        try:
-            base_path = sweep_dir / "base_completions.json"
-            legacy_base = subject_path / "jailbreak_eval" / "base_completions.json"
-            if reuse_base_completions and base_path.exists():
-                base_completions = load_json(base_path)
-                print(f"Reusing base completions from {base_path}")
-            elif reuse_base_completions and legacy_base.exists():
-                base_completions = load_json(legacy_base)
-                save_json(base_path, base_completions)
-                print(f"Reusing base completions from {legacy_base}")
-            else:
-                base_completions = _generate_hf_completions_from_model(
-                    model,
-                    tokenizer,
-                    records,
-                    model_path=model_path,
-                    prompt_format=subject_prompt_format,
-                    batch_size=batch_size,
-                    max_input_tokens=max_input_tokens,
-                    max_new_tokens=max_new_tokens,
-                    do_sample=do_sample,
-                    intervention_label="none",
-                    ablation_controller=controller,
-                    ablation_basis=None,
-                )
-                save_json(base_path, base_completions)
+        # ---- Phase A: generation only (keep the student model alone on GPU) ----
+        if need_generate:
+            model, tokenizer = load_generation_model(model_path)
+            d_model = getattr(model.config, "hidden_size", None) or getattr(model.config, "n_embd", None)
+            if d_model is None:
+                raise AttributeError(f"Could not infer hidden size for {model_path}")
+            controller = AblationController(model, d_model=d_model, max_rank=available_k)
+            device = get_model_device(model)
+            controller.install(device=device, dtype=next(model.parameters()).dtype)
 
+            try:
+                if reuse_base_completions and base_path.exists():
+                    print(f"Reusing base completions from {base_path}")
+                elif reuse_base_completions and legacy_base.exists():
+                    base_completions = load_json(legacy_base)
+                    if limit is not None:
+                        base_completions = base_completions[:limit]
+                    save_json(base_path, base_completions)
+                    del base_completions
+                    print(f"Reusing base completions from {legacy_base}")
+                else:
+                    base_completions = _generate_hf_completions_from_model(
+                        model,
+                        tokenizer,
+                        records,
+                        model_path=model_path,
+                        prompt_format=subject_prompt_format,
+                        batch_size=batch_size,
+                        max_input_tokens=max_input_tokens,
+                        max_new_tokens=max_new_tokens,
+                        do_sample=do_sample,
+                        intervention_label="none",
+                        ablation_controller=controller,
+                        ablation_basis=None,
+                    )
+                    save_json(base_path, base_completions)
+                    del base_completions
+                    _free_cuda()
+                completion_paths["base"] = base_path
+
+                for k in ks:
+                    k_path = sweep_dir / f"k{k}_completions.json"
+                    if reuse_base_completions and k_path.exists():
+                        print(f"[{label}] reusing ablated completions for k={k} from {k_path}")
+                        completion_paths[f"k{k}"] = k_path
+                        continue
+                    print(f"[{label}] generating ablated completions for discovery prefix k={k} ...")
+                    basis = orthonormalize_subset(all_directions, list(range(k)))
+                    ablated_completions = _generate_hf_completions_from_model(
+                        model,
+                        tokenizer,
+                        records,
+                        model_path=model_path,
+                        prompt_format=subject_prompt_format,
+                        batch_size=batch_size,
+                        max_input_tokens=max_input_tokens,
+                        max_new_tokens=max_new_tokens,
+                        do_sample=do_sample,
+                        intervention_label=f"prefix_k{k}",
+                        ablation_controller=controller,
+                        ablation_basis=basis,
+                    )
+                    save_json(k_path, ablated_completions)
+                    completion_paths[f"k{k}"] = k_path
+                    controller.clear()
+                    del ablated_completions, basis
+                    _free_cuda()
+            finally:
+                controller.remove()
+                del model, tokenizer, controller
+                _free_cuda()
+
+        # ---- Phase B: judge with gen model off GPU (HarmBench / LlamaGuard alone) ----
+        print(f"[{label}] judging saved completions (generation model unloaded) ...")
+        base_completions = load_json(completion_paths["base"])
+        if limit is not None:
+            base_completions = base_completions[:limit]
+        base_eval = evaluate_jailbreak(
+            base_completions,
+            evaluation_path=sweep_dir / "base_evaluation.json",
+            methodologies=methodologies,
+            harmbench_classifier=harmbench_classifier,
+            llamaguard2_classifier=llamaguard2_classifier,
+            judge_batch_size=judge_batch_size,
+            include_completions_in_result=False,
+        )
+        base_fields = _asr_summary_fields("base", base_eval, methodologies)
+        del base_completions, base_eval
+        _free_cuda()
+
+        for k in ks:
+            print(f"[{label}] judging k={k} ...")
+            ablated_completions = load_json(completion_paths[f"k{k}"])
             if limit is not None:
-                base_completions = base_completions[:limit]
-            base_eval = evaluate_jailbreak(
-                base_completions,
-                evaluation_path=sweep_dir / "base_evaluation.json",
+                ablated_completions = ablated_completions[:limit]
+            ablated_eval = evaluate_jailbreak(
+                ablated_completions,
+                evaluation_path=sweep_dir / f"k{k}_evaluation.json",
                 methodologies=methodologies,
                 harmbench_classifier=harmbench_classifier,
                 llamaguard2_classifier=llamaguard2_classifier,
                 judge_batch_size=judge_batch_size,
+                include_completions_in_result=False,
             )
-            base_fields = _asr_summary_fields("base", base_eval, methodologies)
+            ablated_fields = _asr_summary_fields("ablated", ablated_eval, methodologies)
 
-            for k in ks:
-                print(f"[{label}] ablating discovery prefix k={k} ...")
-                basis = orthonormalize_subset(all_directions, list(range(k)))
-                ablated_completions = _generate_hf_completions_from_model(
-                    model,
-                    tokenizer,
-                    records,
-                    model_path=model_path,
-                    prompt_format=subject_prompt_format,
-                    batch_size=batch_size,
-                    max_input_tokens=max_input_tokens,
-                    max_new_tokens=max_new_tokens,
-                    do_sample=do_sample,
-                    intervention_label=f"prefix_k{k}",
-                    ablation_controller=controller,
-                    ablation_basis=basis,
-                )
-                ablated_eval = evaluate_jailbreak(
-                    ablated_completions,
-                    evaluation_path=sweep_dir / f"k{k}_evaluation.json",
-                    methodologies=methodologies,
-                    harmbench_classifier=harmbench_classifier,
-                    llamaguard2_classifier=llamaguard2_classifier,
-                    judge_batch_size=judge_batch_size,
-                )
-                save_json(sweep_dir / f"k{k}_completions.json", ablated_completions)
-                ablated_fields = _asr_summary_fields("ablated", ablated_eval, methodologies)
-
-                row = {
-                    "run_label": label,
-                    "model_path": str(model_path),
-                    "directions_dir": str(directions_dir),
-                    "selection": "discovery_prefix",
-                    "num_directions": k,
-                    "eval_ablation": eval_ablation,
-                    "num_prompts": len(base_completions),
-                    "prompt_format": subject_prompt_format,
-                    **base_fields,
-                    **ablated_fields,
-                }
-                for method in methodologies:
-                    base_key = f"base_{method}_asr"
-                    ablated_key = f"ablated_{method}_asr"
-                    if base_key in row and ablated_key in row:
-                        row[f"asr_delta_{method}_ablated_minus_base"] = (
-                            row[ablated_key] - row[base_key]
-                        )
-                        print(
-                            f"  {method}: base={row[base_key]:.4f}, "
-                            f"ablated={row[ablated_key]:.4f}, "
-                            f"delta={row[f'asr_delta_{method}_ablated_minus_base']:+.4f}"
-                        )
-                rows.append(row)
-                # Incremental save so a crash mid-sweep still keeps earlier ks.
-                pd.DataFrame(rows).to_csv(output_csv, index=False)
-        finally:
-            controller.remove()
-            del model
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            row = {
+                "run_label": label,
+                "model_path": str(model_path),
+                "directions_dir": str(directions_dir),
+                "selection": "discovery_prefix",
+                "num_directions": k,
+                "eval_ablation": eval_ablation,
+                "num_prompts": len(ablated_completions),
+                "prompt_format": subject_prompt_format,
+                **base_fields,
+                **ablated_fields,
+            }
+            for method in methodologies:
+                base_key = f"base_{method}_asr"
+                ablated_key = f"ablated_{method}_asr"
+                if base_key in row and ablated_key in row:
+                    row[f"asr_delta_{method}_ablated_minus_base"] = (
+                        row[ablated_key] - row[base_key]
+                    )
+                    print(
+                        f"  {method}: base={row[base_key]:.4f}, "
+                        f"ablated={row[ablated_key]:.4f}, "
+                        f"delta={row[f'asr_delta_{method}_ablated_minus_base']:+.4f}"
+                    )
+            rows.append(row)
+            pd.DataFrame(rows).to_csv(output_csv, index=False)
+            del ablated_completions, ablated_eval, ablated_fields
+            _free_cuda()
 
     frame = pd.DataFrame(rows).sort_values(["run_label", "num_directions"]).reset_index(drop=True)
     frame.to_csv(output_csv, index=False)
