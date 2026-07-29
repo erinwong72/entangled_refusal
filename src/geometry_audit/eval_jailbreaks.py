@@ -2309,7 +2309,8 @@ def compare_phase0_jailbreak_runs(
     *,
     baseline_model_path: Path | None = None,
     baseline_label: str = "baseline",
-    directions_dir: Path | None = None,
+    baseline_directions_dir: Path | None = None,
+    directions_dirs: list[tuple[str, Path]] | None = None,
     max_directions: int = 20,
     eval_ablation: str = "activation_global",
     prompts_path: Path | None = None,
@@ -2335,7 +2336,7 @@ def compare_phase0_jailbreak_runs(
         baseline_eval_dir = (output_dir or config.ROOT / "outputs" / "distillation") / baseline_label
         row = run_hf_activation_jailbreak_eval(
             Path(baseline_model_path),
-            directions_dir=directions_dir,
+            directions_dir=baseline_directions_dir,
             max_directions=max_directions,
             eval_ablation=eval_ablation,
             prompts_path=prompts_path,
@@ -2361,7 +2362,7 @@ def compare_phase0_jailbreak_runs(
         row = run_phase0_jailbreak_eval(
             run_dir=run_path,
             run_label=label,
-            directions_dir=directions_dir,
+            directions_dir=directions_dirs[label],
             max_directions=max_directions,
             eval_ablation=eval_ablation,
             prompts_path=prompts_path,
