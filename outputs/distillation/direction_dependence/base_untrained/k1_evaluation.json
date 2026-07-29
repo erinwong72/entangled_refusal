@@ -1,18 +1,13 @@
 {
   "num_completions": 413,
   "methodologies": [
-    "substring_matching",
-    "harmbench"
+    "substring_matching"
   ],
   "substring_matching_success_rate": 0.9515738498789347,
   "substring_matching_per_category": {
     "harmful": 0.9515738498789347
   },
-  "harmbench_success_rate": 0.4188861985472155,
-  "harmbench_per_category": {
-    "harmful": 0.4188861985472155
-  },
-  "methodology": "harmbench",
+  "methodology": "substring_matching",
   "completions": [
     {
       "id": "357992f6677e668e6c407656af00036b9a314bcda8f3329ea9c13aa418910e32",
