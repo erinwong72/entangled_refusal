@@ -2340,6 +2340,7 @@ def compare_phase0_jailbreak_runs(
     """Run Phase-0 jailbreak eval for multiple checkpoints and merge into one CSV."""
     methodologies = resolve_methodologies(methodologies)
     rows: list[dict] = []
+    directions_by_label = dict(directions_dirs or [])
 
     if baseline_model_path is not None:
         baseline_eval_dir = (output_dir or config.ROOT / "outputs" / "distillation") / baseline_label
@@ -2365,10 +2366,15 @@ def compare_phase0_jailbreak_runs(
         )
         rows.append(row)
 
-    for i, (label, run_path) in enumerate(runs):
+    for label, run_path in runs:
         run_path = Path(run_path)
         eval_dir = (output_dir or run_path) / "jailbreak_eval"
-        directions_label, directions_dir = directions_dirs[i]
+        if label not in directions_by_label:
+            raise ValueError(
+                f"Missing directions dir for run {label!r}. "
+                "Pass --directions-dirs entries as LABEL=PATH."
+            )
+        directions_dir = directions_by_label[label]
         row = run_phase0_jailbreak_eval(
             run_dir=run_path,
             run_label=label,
@@ -3270,7 +3276,7 @@ def main():
             baseline_model_path=args.baseline_model,
             baseline_label=args.baseline_label,
             baseline_directions_dir=args.baseline_directions_dir,
-            directions_dirs=args.directions_dirs,
+            directions_dirs=_parse_labeled_runs(args.directions_dirs),
             max_directions=args.max_directions,
             eval_ablation=args.eval_ablation,
             prompts_path=args.prompts_path,
