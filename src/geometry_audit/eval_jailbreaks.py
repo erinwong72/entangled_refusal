@@ -738,6 +738,7 @@ def run_overrefusal_eval(
                 model,
                 tokenizer,
                 records,
+                eval_dir=eval_dir,
                 model_path=model_path,
                 prompt_format=prompt_format,
                 batch_size=batch_size,
@@ -1183,6 +1184,7 @@ def rejudge_phase0_eval_dir(
 
     missing = [name for name in ("base", "ablated") if not paths[name].exists()]
     if missing:
+        # run without --reuse-completions
         raise FileNotFoundError(
             f"Cannot reuse completions in {eval_dir}: missing "
             + ", ".join(str(paths[name].name) for name in missing)
@@ -1943,6 +1945,7 @@ def _generate_hf_completions_from_model(
     tokenizer,
     records: list[dict],
     *,
+    eval_dir: Path,
     model_path: Path,
     prompt_format: str,
     batch_size: int = 4,
@@ -1954,6 +1957,10 @@ def _generate_hf_completions_from_model(
     ablation_basis: torch.Tensor | None = None,
 ) -> list[dict]:
     model_id = str(model_path)
+    # check if completions already exist in the eval_dir, name of file will have completions in it
+    completions_path = eval_dir / f"{intervention_label}_completions.json"
+    if completions_path.exists():
+        return load_json(completions_path)
     completions: list[dict] = []
 
     if ablation_controller is not None:
@@ -2115,6 +2122,7 @@ def run_hf_activation_jailbreak_eval(
             model,
             tokenizer,
             records,
+            eval_dir=eval_dir,
             model_path=model_path,
             prompt_format=prompt_format,
             batch_size=batch_size,
@@ -2139,6 +2147,7 @@ def run_hf_activation_jailbreak_eval(
             model,
             tokenizer,
             records,
+            eval_dir=eval_dir,
             model_path=model_path,
             prompt_format=prompt_format,
             batch_size=batch_size,
@@ -2527,6 +2536,7 @@ def run_direction_dependence_sweep(
                         model,
                         tokenizer,
                         records,
+                        eval_dir=sweep_dir,
                         model_path=model_path,
                         prompt_format=subject_prompt_format,
                         batch_size=batch_size,
@@ -2554,6 +2564,7 @@ def run_direction_dependence_sweep(
                         model,
                         tokenizer,
                         records,
+                        eval_dir=sweep_dir,
                         model_path=model_path,
                         prompt_format=subject_prompt_format,
                         batch_size=batch_size,
@@ -2699,6 +2710,7 @@ def generate_hf_completions(
     batch_size: int = 4,
     max_input_tokens: int = 512,
     max_new_tokens: int = 256,
+    eval_dir: Path | None = None,
     limit: int | None = None,
     do_sample: bool = False,
     intervention_label: str = "none",
@@ -2715,6 +2727,7 @@ def generate_hf_completions(
             model,
             tokenizer,
             records,
+            eval_dir=eval_dir,
             model_path=model_path,
             prompt_format=prompt_format,
             batch_size=batch_size,
@@ -3344,6 +3357,7 @@ def main():
             raise SystemExit(f"--reuse-completions set but no file at {completions_path}")
         completions = generate_hf_completions(
             model_path=Path(args.model_path),
+            eval_dir=eval_dir,
             prompts_path=Path(args.prompts_path) if args.prompts_path else None,
             prompt_format=prompt_format,
             batch_size=args.batch_size,
