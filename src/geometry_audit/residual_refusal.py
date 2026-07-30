@@ -182,30 +182,38 @@ def score_step_candidates(
         metric="composite_score",
         top_k=config.TOP_K_CANDIDATES,
     )
-    return score_candidate_frame(
-        model,
-        top_candidates,
-        working_store["probe_test"]["harmful"],
-        working_store["probe_test"]["benign"],
-        tokenized_splits["probe_test"]["harmful"],
-        tokenized_splits["probe_test"]["benign"],
-        previous_candidates=previous_candidates,
-        discovery_mode=discovery_mode,
-    )
+    if discovery_mode == "offline":
+        return top_candidates
+    else:
+        return score_candidate_frame(
+            model,
+            top_candidates,
+            working_store["probe_test"]["harmful"],
+            working_store["probe_test"]["benign"],
+            tokenized_splits["probe_test"]["harmful"],
+            tokenized_splits["probe_test"]["benign"],
+            previous_candidates=previous_candidates,
+            discovery_mode=discovery_mode,
+        )
 
 
 def backfill_next_best(discovered: list[dict], step_table: pd.DataFrame) -> None:
     if not discovered:
         return
+    # if local_intervention_score is not available, use composite_score
+    if "local_intervention_score" not in step_table.columns:
+        metric = "composite_score"
+    else:
+        metric = "local_intervention_score"
     next_top = select_ranked_candidates(
         step_table,
-        metric="local_intervention_score",
+        metric=metric,
         top_k=1,
     ).iloc[0]
     previous = discovered[-1]
-    previous["next_best_local_intervention_score"] = float(next_top["local_intervention_score"])
-    previous["residual_gain_ratio"] = previous["next_best_local_intervention_score"] / max(
-        previous["local_intervention_score"], 1e-8
+    previous["next_best_score"] = float(next_top[metric])
+    previous["residual_gain_ratio"] = previous["next_best_score"] / max(
+        previous[metric], 1e-8
     )
 
 
@@ -252,16 +260,16 @@ def run_residual_discovery(
             # drop direction columns, will be saved separately later
             logged_table = step_table.drop(columns=["direction"])
             logged_table.to_csv(history_dir / f"step_{step}.csv", index=False)
-
+        
         top_row = select_ranked_candidates(
             step_table,
-            metric="local_intervention_score",
+            metric="composite_score" if discovery_mode == "offline" else "local_intervention_score",
             top_k=1,
         ).iloc[0]
         candidate = row_to_candidate(top_row, discovery_mode=discovery_mode)
         candidate["step"] = step
         candidate["cosine_to_prev"] = 0.0
-        candidate["next_best_local_intervention_score"] = float("nan")
+        candidate["next_best_score"] = float("nan")
         candidate["residual_gain_ratio"] = float("nan")
         if previous_direction is not None:
             candidate["cosine_to_prev"] = F.cosine_similarity(
@@ -294,11 +302,11 @@ def run_residual_discovery(
                 "act_name",
                 "layer",
                 "rel_pos",
-                "local_intervention_score",
+                "composite_score" if discovery_mode == "offline" else "local_intervention_score",
                 "ablation_score",
                 "steering_score",
                 "cosine_to_prev",
-                "next_best_local_intervention_score",
+                "next_best_score",
                 "residual_gain_ratio",
             ]
             if discovery_mode == "arditi":
@@ -313,7 +321,7 @@ def run_residual_discovery(
             asr_callback(step, summary_df)
 
         if (
-            candidate["local_intervention_score"] < config.RESIDUAL_SCORE_THRESHOLD
+            candidate["composite_score" if discovery_mode == "offline" else "local_intervention_score"] < config.RESIDUAL_SCORE_THRESHOLD
             or candidate["bootstrap_stability"] < config.RESIDUAL_STABILITY_THRESHOLD
         ):
             break

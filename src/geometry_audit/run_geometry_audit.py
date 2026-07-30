@@ -64,12 +64,13 @@ def parse_args():
     )
     parser.add_argument(
         "--discovery_mode",
-        choices=["local", "arditi"],
+        choices=["local", "arditi", "offline"],
         default=config.DISCOVERY_MODE,
         help=(
             "How directions are discovered/scored. Independent of --eval_ablation. "
             "local: site-local intervention scoring. "
             "arditi: global activation scoring during discovery."
+            "offline: no forward pass/intervention score during discovery."
         ),
     )
     parser.add_argument(
