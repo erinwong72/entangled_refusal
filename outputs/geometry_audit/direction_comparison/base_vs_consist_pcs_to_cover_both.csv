@@ -1,0 +1,3 @@
+threshold,n_pcs_to_cover_both,covers_both,energy_a_at_cover,energy_b_at_cover
+0.9,9,True,0.9284050167129733,0.9188774294566858
+0.95,12,True,0.9503059522687775,0.9529026138535138

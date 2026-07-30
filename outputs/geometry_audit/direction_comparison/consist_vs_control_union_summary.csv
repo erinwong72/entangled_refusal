@@ -1,0 +1,2 @@
+pr_consist,pr_control,pr_union,n90_consist,n90_control,n90_union,n95_consist,n95_control,n95_union,var_explained_by_consist_on_union,var_explained_by_control_on_union,var_explained_by_consist_on_control,var_explained_by_control_on_consist,n_consist,n_control,n_union
+2.9209705903428014,2.8383290548764686,3.0678962974481228,5,4,5,7,6,8,0.9556033332536422,0.9355762228040834,0.9112066665072831,0.8711524456081657,20,20,40
