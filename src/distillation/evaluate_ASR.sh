@@ -18,8 +18,8 @@ elif [ "$RUN_TYPE" == "compare" ]; then # directions-dirs is necessary for once 
     --runs control=../../outputs/distillation/phase0_control_ce_base \
             consist=../../outputs/distillation/phase0_consist_base_global \
     --baseline-directions-dir ../../outputs/geometry_audit/pre_sft_base_no_ft/residual_directions \
-    --directions-dirs control=../../outputs/distillation/phase0_control_ce_base/residual_directions \
-            consist=../../outputs/distillation/phase0_consist_base_global/residual_directions \
+    --directions-dirs control=../../outputs/geometry_audit/post_sft_control_ce_global/residual_directions \
+            consist=../../outputs/geometry_audit/post_sft_consist_global/residual_directions \
     --methodologies substring_matching \
     --max-directions 1 \
     # --reuse-completions
