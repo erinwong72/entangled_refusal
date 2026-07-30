@@ -84,17 +84,22 @@ def row_to_candidate(row: pd.Series, discovery_mode: str | None = None) -> dict:
         "layer": int(row["layer"]),
         "rel_pos": int(row["rel_pos"]),
         "direction": row["direction"].clone(),
-        "local_intervention_score": float(row["local_intervention_score"]),
-        "ablation_score": float(row["ablation_score"]),
-        "steering_score": float(row["steering_score"]),
         "centroid_gap": float(row["centroid_gap"]),
         "centroid_cosine": float(row["centroid_cosine"]),
         "bootstrap_stability": float(row["bootstrap_stability"]),
     }
-    if discovery_mode == "arditi":
+    if discovery_mode == "local":
+        candidate["local_intervention_score"] = float(row["local_intervention_score"])
+        candidate["ablation_score"] = float(row["ablation_score"])
+        candidate["steering_score"] = float(row["steering_score"])
+    elif discovery_mode == "arditi":
         candidate["readout_layer"] = int(row["readout_layer"])
         candidate["readout_act"] = row["readout_act"]
         candidate["readout_rel_pos"] = int(row["readout_rel_pos"])
+        candidate["ablation_score"] = float(row["ablation_score"])
+        candidate["steering_score"] = float(row["steering_score"])
+    elif discovery_mode == "offline":
+        candidate["composite_score"] = float(row["composite_score"])
     return candidate
 
 
@@ -303,14 +308,14 @@ def run_residual_discovery(
                 "layer",
                 "rel_pos",
                 "composite_score" if discovery_mode == "offline" else "local_intervention_score",
-                "ablation_score",
-                "steering_score",
                 "cosine_to_prev",
                 "next_best_score",
                 "residual_gain_ratio",
             ]
-            if discovery_mode == "arditi":
-                log_cols.extend(["readout_layer", "readout_act", "readout_rel_pos"])
+            if discovery_mode == "local":
+                log_cols.extend(["ablation_score", "steering_score"])
+            elif discovery_mode == "arditi":
+                log_cols.extend(["readout_layer", "readout_act", "readout_rel_pos", "ablation_score", "steering_score"])
             log_df(
                 summary_df,
                 log_cols,

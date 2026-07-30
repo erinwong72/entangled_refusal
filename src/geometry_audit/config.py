@@ -9,7 +9,13 @@ CHECKPOINT_LABEL = "pre_sft_base_no_ft_global"
 PROMPT_FORMAT = "plain"  # "plain" for base models, "chat" for instruct models
 
 DATA_ROOT = ROOT / "dataset" / "synthesized"
-OUTPUT_ROOT = ROOT / "outputs" / "geometry_audit" / CHECKPOINT_LABEL
+# "local": ablate/steer at candidate layer+rel_pos, read out at candidate site
+# "arditi": discover direction at candidate layer+rel_pos;
+#           ablate all layers×all positions; steer at discovered layer×all positions;
+#           ablation readout at last-layer resid_post; steering score at discovered layer
+# "offline": discover direction offline without intervention
+DISCOVERY_MODE = "offline"
+OUTPUT_ROOT = ROOT / "outputs" / "geometry_audit" / DISCOVERY_MODE / CHECKPOINT_LABEL
 # shared cache root for all checkpoints so no duplicating files
 CACHE_ROOT = ROOT / "outputs" / "geometry_audit" / "activation_cache"
 OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
@@ -37,12 +43,6 @@ TOP_K_CANDIDATES = 3 # was 5, but too slow to run
 RESIDUAL_MAX_STEPS = 20
 RESIDUAL_SCORE_THRESHOLD = 0.05
 RESIDUAL_STABILITY_THRESHOLD = 0.55
-
-# "local": ablate/steer at candidate layer+rel_pos, read out at candidate site
-# "arditi": discover direction at candidate layer+rel_pos;
-#           ablate all layers×all positions; steer at discovered layer×all positions;
-#           ablation readout at last-layer resid_post; steering score at discovered layer
-DISCOVERY_MODE = "local"
 
 # How jailbreak ASR removes refusal — independent of discovery_mode:
 # "activation_local": activation hooks at each direction's discovery site

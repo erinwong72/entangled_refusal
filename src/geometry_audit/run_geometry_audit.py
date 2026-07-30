@@ -143,7 +143,7 @@ def apply_config_overrides(args) -> None:
 
     if args.checkpoint_label is not None:
         config.CHECKPOINT_LABEL = args.checkpoint_label
-        config.OUTPUT_ROOT = config.ROOT / "outputs" / "geometry_audit" / args.checkpoint_label
+        config.OUTPUT_ROOT = config.ROOT / "outputs" / "geometry_audit" / args.discovery_mode / args.checkpoint_label
 
     if args.output_root is not None:
         config.OUTPUT_ROOT = Path(args.output_root).expanduser().resolve()
