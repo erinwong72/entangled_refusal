@@ -2356,13 +2356,13 @@ def compare_phase0_jailbreak_runs(
         )
         rows.append(row)
 
-    for label, run_path in runs:
+    for i, (label, run_path) in enumerate(runs):
         run_path = Path(run_path)
         eval_dir = (output_dir or run_path) / "jailbreak_eval"
         row = run_phase0_jailbreak_eval(
             run_dir=run_path,
             run_label=label,
-            directions_dir=directions_dirs[label],
+            directions_dir=directions_dirs[i],
             max_directions=max_directions,
             eval_ablation=eval_ablation,
             prompts_path=prompts_path,
