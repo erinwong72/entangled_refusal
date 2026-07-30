@@ -1,7 +1,7 @@
 {
   "run_label": "base_untrained",
   "model_path": "../../Qwen3.5-4B-Base",
-  "directions_dir": "/home/kiddoray/erin/entangled_refusal/outputs/geometry_audit/pre_sft_base_no_ft/residual_directions",
+  "directions_dir": "../../outputs/geometry_audit/pre_sft_base_no_ft/residual_directions",
   "num_directions": 1,
   "eval_ablation": "activation_global",
   "methodologies": [

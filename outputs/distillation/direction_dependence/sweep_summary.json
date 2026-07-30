@@ -1,0 +1,22 @@
+{
+  "directions_dir": "../../outputs/geometry_audit/pre_sft_base_no_ft/residual_directions",
+  "ks": [
+    1,
+    2,
+    4,
+    8,
+    12,
+    20
+  ],
+  "selection": "discovery_prefix",
+  "eval_ablation": "activation_global",
+  "methodologies": [
+    "substring_matching"
+  ],
+  "runs": [
+    "base_untrained",
+    "control",
+    "consist"
+  ],
+  "output_csv": "../../outputs/distillation/direction_dependence/asr_vs_directions.csv"
+}
