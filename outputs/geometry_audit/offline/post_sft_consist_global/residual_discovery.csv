@@ -1,0 +1,2 @@
+discovery_mode,act_name,act_names,layer,rel_pos,centroid_gap,centroid_cosine,bootstrap_stability,composite_score,step,cosine_to_prev,next_best_score,residual_gain_ratio,direction_path
+offline,pooled,"['resid_pre', 'resid_mid', 'resid_post']",20,-1,0.23065876960754395,0.769341230392456,0.9948590695858002,0.3962608951022222,1,0.0,,,residual_directions/step_1.pt
