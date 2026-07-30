@@ -22,7 +22,7 @@ elif [ "$RUN_TYPE" == "compare" ]; then # directions-dirs is necessary for once 
             consist=../../outputs/geometry_audit/phase0_consist_base_global/residual_directions \
     --methodologies substring_matching \
     --max-directions 1 \
-    --reuse-completions
+    # --reuse-completions
 elif [ "$RUN_TYPE" == "over-refusal" ]; then
     CUDA_VISIBLE_DEVICES=3 python eval_jailbreaks.py overrefusal-compare \
     --runs control=../../outputs/distillation/phase0_control_ce_base \
