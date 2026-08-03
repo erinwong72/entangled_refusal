@@ -1,0 +1,2 @@
+pr_consist-online,pr_consist-offline,pr_union,n90_consist-online,n90_consist-offline,n90_union,n95_consist-online,n95_consist-offline,n95_union,var_explained_by_consist-online_on_union,var_explained_by_consist-offline_on_union,var_explained_by_consist-online_on_consist-offline,var_explained_by_consist-offline_on_consist-online,n_consist-online,n_consist-offline,n_union
+2.9209705903428036,2.8349484708557724,2.8906442738170415,5,4,5,7,6,7,0.9982070476895671,0.9876978390628022,0.9964140953791345,0.9753956781256047,20,20,40
