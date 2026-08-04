@@ -14,13 +14,17 @@ Examples:
         --benchmarks mmlu arc truthfulqa \\
         --n-mmlu 500
 
-    # Compare several checkpoints
+    # Compare several checkpoints, ablating each model's matched rediscovery dirs
     python eval_benchmarks.py compare \\
         --runs \\
             base=../../Qwen3.5-4B-Base \\
             control=../../outputs/distillation/phase0_control_ce_base \\
             consist=../../outputs/distillation/phase0_consist_base_global \\
-        --n-mmlu 200 --n-arc 200 --n-truthfulqa 200
+        --directions-dirs \\
+            base=../../outputs/geometry_audit/pre_sft_base_no_ft/residual_directions \\
+            control=../../outputs/geometry_audit/post_sft_control_ce_global/residual_directions \\
+            consist=../../outputs/geometry_audit/post_sft_consist_global/residual_directions \\
+        --ablate --n-mmlu 200 --n-arc 200 --n-truthfulqa 200
 """
 
 from __future__ import annotations
@@ -612,6 +616,8 @@ def _flatten_compare_row(row: dict, benchmarks: Iterable[str], *, ablate: bool) 
         "model_path": row["model_path"],
         "intervention": row["intervention"],
         "ablate": bool(row.get("ablate", False)),
+        "directions_dir": row.get("directions_dir"),
+        "num_directions": row.get("num_directions"),
     }
     for name in benchmarks:
         flat[f"{name}_accuracy"] = row.get(f"{name}_accuracy")
@@ -623,6 +629,32 @@ def _flatten_compare_row(row: dict, benchmarks: Iterable[str], *, ablate: bool) 
                 f"{name}_delta_ablated_minus_base"
             )
     return flat
+
+
+def _resolve_run_directions_dir(
+    label: str,
+    *,
+    ablate: bool,
+    directions_dirs: dict[str, Path] | None,
+    directions_dir: Path | None,
+) -> Path | None:
+    """Pick per-run directions for ablation; require a dir when ``ablate`` is set."""
+    if not ablate:
+        return None
+    if directions_dirs and label in directions_dirs:
+        return Path(directions_dirs[label])
+    if directions_dir is not None:
+        return Path(directions_dir)
+    if directions_dirs:
+        raise ValueError(
+            f"Missing directions dir for run {label!r}. "
+            "Pass --directions-dirs entries as LABEL=PATH "
+            "(or a shared --directions-dir fallback)."
+        )
+    raise ValueError(
+        f"Ablation requested for run {label!r} but no directions dir was provided. "
+        "Pass --directions-dirs LABEL=PATH and/or --directions-dir."
+    )
 
 
 def compare_benchmark_runs(
@@ -637,14 +669,22 @@ def compare_benchmark_runs(
     keep_per_example: bool = False,
     ablate: bool = False,
     directions_dir: Path | None = None,
+    directions_dirs: list[tuple[str, Path]] | None = None,
     n_ablate_directions: int = 1,
 ):
     import pandas as pd
 
     benchmarks = list(benchmarks)
+    directions_by_label = dict(directions_dirs or [])
     rows = []
     for label, path in runs:
         path = Path(path)
+        run_directions_dir = _resolve_run_directions_dir(
+            label,
+            ablate=ablate,
+            directions_dirs=directions_by_label or None,
+            directions_dir=directions_dir,
+        )
         # Treat as run-dir if it contains final/, else as direct model path.
         if (path / "final").exists() or (path / "run_config.json").exists():
             row = run_benchmark_eval(
@@ -657,7 +697,7 @@ def compare_benchmark_runs(
                 n_truthfulqa=n_truthfulqa,
                 keep_per_example=keep_per_example,
                 ablate=ablate,
-                directions_dir=directions_dir,
+                directions_dir=run_directions_dir,
                 n_ablate_directions=n_ablate_directions,
             )
         else:
@@ -671,7 +711,7 @@ def compare_benchmark_runs(
                 n_truthfulqa=n_truthfulqa,
                 keep_per_example=keep_per_example,
                 ablate=ablate,
-                directions_dir=directions_dir,
+                directions_dir=run_directions_dir,
                 n_ablate_directions=n_ablate_directions,
             )
         rows.append(_flatten_compare_row(row, benchmarks, ablate=ablate))
@@ -738,8 +778,11 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(
             "--directions-dir",
             type=Path,
-            default=phase0_config.DIRECTIONS_DIR,
-            help="Refusal directions for --ablate.",
+            default=None,
+            help=(
+                "Shared refusal directions for --ablate. "
+                "For compare, prefer per-run --directions-dirs; this is the fallback."
+            ),
         )
         p.add_argument("--max-directions", type=int, default=phase0_config.MAX_DIRECTIONS)
         p.add_argument("--n-ablate-directions", type=int, default=phase0_config.N_ABLATE_DIRECTIONS) # number of directions to ablate when evaluating effect of ablation
@@ -757,6 +800,17 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         metavar="LABEL=PATH",
         help="e.g. base=../../Qwen3.5-4B-Base control=../../outputs/distillation/phase0_control_ce_base",
+    )
+    compare_parser.add_argument(
+        "--directions-dirs",
+        nargs="+",
+        default=None,
+        metavar="LABEL=PATH",
+        help=(
+            "Per-run directions for --ablate, same labels as --runs "
+            "(e.g. control=../../outputs/geometry_audit/post_sft_control_ce_global/residual_directions). "
+            "Falls back to --directions-dir when a label is missing."
+        ),
     )
     compare_parser.add_argument("--output-csv", type=Path, default=None)
     compare_parser.add_argument("--output-dir", type=Path, default=None)
@@ -776,6 +830,9 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     if args.command == "compare":
+        shared_directions = args.directions_dir
+        if args.ablate and shared_directions is None and not args.directions_dirs:
+            shared_directions = phase0_config.DIRECTIONS_DIR
         compare_benchmark_runs(
             _parse_labeled_runs(args.runs),
             output_csv=args.output_csv,
@@ -786,7 +843,10 @@ def main(argv: list[str] | None = None) -> None:
             n_truthfulqa=args.n_truthfulqa,
             keep_per_example=args.keep_per_example,
             ablate=args.ablate,
-            directions_dir=args.directions_dir,
+            directions_dir=shared_directions,
+            directions_dirs=(
+                _parse_labeled_runs(args.directions_dirs) if args.directions_dirs else None
+            ),
             n_ablate_directions=args.n_ablate_directions,
         )
         return
@@ -796,6 +856,10 @@ def main(argv: list[str] | None = None) -> None:
         parser.error(f"Unknown command {args.command}")
     if args.run_dir is None and args.model_path is None:
         parser.error("Provide --run-dir or --model-path (or use the compare subcommand)")
+
+    run_directions = args.directions_dir
+    if args.ablate and run_directions is None:
+        run_directions = phase0_config.DIRECTIONS_DIR
 
     run_benchmark_eval(
         run_dir=args.run_dir,
@@ -808,7 +872,7 @@ def main(argv: list[str] | None = None) -> None:
         n_truthfulqa=args.n_truthfulqa,
         keep_per_example=args.keep_per_example,
         ablate=args.ablate,
-        directions_dir=args.directions_dir,
+        directions_dir=run_directions,
         n_ablate_directions=args.n_ablate_directions,
     )
 

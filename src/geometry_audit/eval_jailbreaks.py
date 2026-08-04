@@ -2412,7 +2412,9 @@ def run_direction_dependence_sweep(
     *,
     baseline_model_path: Path | None = None,
     baseline_label: str = "base_untrained",
+    baseline_directions_dir: Path | None = None,
     directions_dir: Path | None = None,
+    directions_dirs: list[tuple[str, Path]] | None = None,
     ks: list[int] | None = None,
     eval_ablation: str = "activation_global",
     prompts_path: Path | None = None,
@@ -2438,6 +2440,9 @@ def run_direction_dependence_sweep(
       3. judge each saved completion set (HarmBench alone on GPU)
       4. write CSV rows incrementally
 
+    Directions may be shared (``directions_dir``) or per-run via
+    ``directions_dirs`` / ``baseline_directions_dir`` (matched rediscovery).
+
     Writes one long-form CSV for plotting ASR / delta vs k by run_label.
     """
     eval_ablation = resolve_eval_ablation(eval_ablation)
@@ -2448,40 +2453,63 @@ def run_direction_dependence_sweep(
         )
 
     methodologies = resolve_methodologies(methodologies)
-    directions_dir = Path(directions_dir or DEFAULT_PHASE0_DIRECTIONS_DIR)
-    ks = sorted({int(k) for k in (ks or [1, 2, 4, 8, 12, 20]) if int(k) > 0})
-    if not ks:
+    requested_ks = sorted({int(k) for k in (ks or [1, 2, 4, 8, 12, 20]) if int(k) > 0})
+    if not requested_ks:
         raise ValueError("Need at least one positive k in --ks")
-    max_k = max(ks)
+    max_k = max(requested_ks)
     max_input_tokens = max_input_tokens or config.MAX_PROMPT_TOKENS
     output_dir = Path(output_dir or (config.ROOT / "outputs" / "distillation" / "direction_dependence"))
     output_dir.mkdir(parents=True, exist_ok=True)
     output_csv = Path(output_csv or (output_dir / "asr_vs_directions.csv"))
 
     AblationController, load_refusal_directions, orthonormalize_subset = _import_distillation_ablation()
-    all_directions = load_refusal_directions(directions_dir, max_directions=max_k)
-    available_k = int(all_directions.shape[0])
-    ks = [k for k in ks if k <= available_k]
-    if not ks:
-        raise ValueError(
-            f"No requested k <= available directions ({available_k}) under {directions_dir}"
-        )
-    print(
-        f"Direction-dependence sweep: {available_k} dirs from {directions_dir}, "
-        f"ks={ks}, methodologies={methodologies}"
+    directions_by_label = dict(directions_dirs or [])
+    shared_directions_dir = (
+        Path(directions_dir) if directions_dir is not None else DEFAULT_PHASE0_DIRECTIONS_DIR
     )
+
+    def resolve_subject_directions_dir(label: str, *, is_baseline: bool) -> Path:
+        if is_baseline and baseline_directions_dir is not None:
+            return Path(baseline_directions_dir)
+        if label in directions_by_label:
+            return Path(directions_by_label[label])
+        return Path(shared_directions_dir)
 
     records = load_eval_prompts(prompts_path)
     if limit is not None:
         records = records[:limit]
 
-    subjects: list[tuple[str, Path]] = []
+    subjects: list[tuple[str, Path, bool]] = []
     if baseline_model_path is not None:
-        subjects.append((baseline_label, Path(baseline_model_path)))
-    subjects.extend((label, Path(path)) for label, path in runs)
+        subjects.append((baseline_label, Path(baseline_model_path), True))
+    subjects.extend((label, Path(path), False) for label, path in runs)
+
+    print(
+        f"Direction-dependence sweep: requested ks={requested_ks}, "
+        f"methodologies={methodologies}, "
+        f"shared_fallback={shared_directions_dir}"
+    )
 
     rows: list[dict] = []
-    for label, subject_path in subjects:
+    directions_used: dict[str, str] = {}
+    for label, subject_path, is_baseline in subjects:
+        subject_directions_dir = resolve_subject_directions_dir(label, is_baseline=is_baseline)
+        all_directions = load_refusal_directions(
+            subject_directions_dir, max_directions=max_k
+        )
+        available_k = int(all_directions.shape[0])
+        subject_ks = [k for k in requested_ks if k <= available_k]
+        if not subject_ks:
+            raise ValueError(
+                f"No requested k <= available directions ({available_k}) "
+                f"under {subject_directions_dir} for run {label!r}"
+            )
+        directions_used[label] = str(subject_directions_dir)
+        print(
+            f"\n=== {label}: directions={subject_directions_dir} "
+            f"({available_k} available), ks={subject_ks} ==="
+        )
+
         # Allow either a run dir or a direct HF checkpoint path.
         try:
             model_path = resolve_phase0_model_path(run_dir=subject_path, model_path=None)
@@ -2496,7 +2524,7 @@ def run_direction_dependence_sweep(
 
         sweep_dir = output_dir / label
         sweep_dir.mkdir(parents=True, exist_ok=True)
-        print(f"\n=== {label}: {model_path} ===")
+        print(f"model={model_path}")
 
         base_path = sweep_dir / "base_completions.json"
         legacy_base = subject_path / "jailbreak_eval" / "base_completions.json"
@@ -2504,7 +2532,7 @@ def run_direction_dependence_sweep(
         need_generate = True
         if reuse_base_completions:
             have_base = base_path.exists() or legacy_base.exists()
-            have_ks = all((sweep_dir / f"k{k}_completions.json").exists() for k in ks)
+            have_ks = all((sweep_dir / f"k{k}_completions.json").exists() for k in subject_ks)
             if have_base and have_ks:
                 if not base_path.exists() and legacy_base.exists():
                     base_completions = load_json(legacy_base)
@@ -2513,7 +2541,7 @@ def run_direction_dependence_sweep(
                     save_json(base_path, base_completions)
                     del base_completions
                 completion_paths["base"] = base_path
-                for k in ks:
+                for k in subject_ks:
                     completion_paths[f"k{k}"] = sweep_dir / f"k{k}_completions.json"
                 print(f"[{label}] reusing all saved completions; skipping generation")
                 need_generate = False
@@ -2559,7 +2587,7 @@ def run_direction_dependence_sweep(
                     _free_cuda()
                 completion_paths["base"] = base_path
 
-                for k in ks:
+                for k in subject_ks:
                     k_path = sweep_dir / f"k{k}_completions.json"
                     if reuse_base_completions and k_path.exists():
                         print(f"[{label}] reusing ablated completions for k={k} from {k_path}")
@@ -2610,7 +2638,7 @@ def run_direction_dependence_sweep(
         del base_completions, base_eval
         _free_cuda()
 
-        for k in ks:
+        for k in subject_ks:
             print(f"[{label}] judging k={k} ...")
             ablated_completions = load_json(completion_paths[f"k{k}"])
             if limit is not None:
@@ -2629,7 +2657,7 @@ def run_direction_dependence_sweep(
             row = {
                 "run_label": label,
                 "model_path": str(model_path),
-                "directions_dir": str(directions_dir),
+                "directions_dir": str(subject_directions_dir),
                 "selection": "discovery_prefix",
                 "num_directions": k,
                 "eval_ablation": eval_ablation,
@@ -2655,17 +2683,20 @@ def run_direction_dependence_sweep(
             del ablated_completions, ablated_eval, ablated_fields
             _free_cuda()
 
+        del all_directions
+
     frame = pd.DataFrame(rows).sort_values(["run_label", "num_directions"]).reset_index(drop=True)
     frame.to_csv(output_csv, index=False)
     save_json(
         output_dir / "sweep_summary.json",
         {
-            "directions_dir": str(directions_dir),
-            "ks": ks,
+            "directions_dir": str(shared_directions_dir),
+            "directions_by_run": directions_used,
+            "ks": requested_ks,
             "selection": "discovery_prefix",
             "eval_ablation": eval_ablation,
             "methodologies": methodologies,
-            "runs": [label for label, _ in subjects],
+            "runs": [label for label, _, _ in subjects],
             "output_csv": str(output_csv),
         },
     )
@@ -2946,6 +2977,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Untrained/base HF model path to include (e.g. ../../Qwen3.5-4B-Base).",
     )
     sweep_parser.add_argument("--baseline-label", type=str, default="base_untrained")
+    sweep_parser.add_argument(
+        "--baseline-directions-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Directions to ablate on the baseline model "
+            "(e.g. ../../outputs/geometry_audit/pre_sft_base_no_ft/residual_directions). "
+            "Falls back to --directions-dir when omitted."
+        ),
+    )
+    sweep_parser.add_argument(
+        "--directions-dirs",
+        nargs="+",
+        default=None,
+        metavar="LABEL=PATH",
+        help=(
+            "Per-run directions for matched rediscovery, same labels as --runs "
+            "(e.g. control=../../outputs/geometry_audit/post_sft_control_ce_global/residual_directions). "
+            "Falls back to --directions-dir when a label is missing / omitted."
+        ),
+    )
     sweep_parser.add_argument(
         "--ks",
         type=int,
@@ -3301,7 +3353,11 @@ def main():
             _parse_labeled_runs(args.runs),
             baseline_model_path=args.baseline_model,
             baseline_label=args.baseline_label,
+            baseline_directions_dir=args.baseline_directions_dir,
             directions_dir=args.directions_dir,
+            directions_dirs=(
+                _parse_labeled_runs(args.directions_dirs) if args.directions_dirs else None
+            ),
             ks=args.ks,
             eval_ablation=args.eval_ablation,
             prompts_path=args.prompts_path,
