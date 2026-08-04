@@ -1,0 +1,2 @@
+pr_base-online,pr_control-online,pr_union,n90_base-online,n90_control-online,n90_union,n95_base-online,n95_control-online,n95_union,var_explained_by_base-online_on_union,var_explained_by_control-online_on_union,var_explained_by_base-online_on_control-online,var_explained_by_control-online_on_base-online,n_base-online,n_control-online,n_union
+2.4874518130213814,2.8383290548764686,3.84737811378347,4,4,7,7,6,11,0.7047630285274088,0.7367305868387277,0.4095260570548182,0.47346117367745394,20,20,40
