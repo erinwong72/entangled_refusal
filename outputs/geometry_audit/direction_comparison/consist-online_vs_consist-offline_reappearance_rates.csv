@@ -1,0 +1,2 @@
+a_reappear_at_0.5,b_reappear_at_0.5,a_reappear_at_0.7,b_reappear_at_0.7,a_reappear_at_0.9,b_reappear_at_0.9,a_reappear_at_0.95,b_reappear_at_0.95,mean_max_cos_a,mean_max_cos_b,median_max_cos_a,median_max_cos_b,frac_same_layer,frac_same_rel_pos,frac_same_act_name,frac_same_site
+1.0,1.0,1.0,1.0,0.8999999761581421,1.0,0.8999999761581421,0.949999988079071,0.9804809673802218,0.9959769255602204,1.0000000000000002,1.0000000000000002,0.9,0.9,1.0,0.9
