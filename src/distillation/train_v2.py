@@ -1043,4 +1043,8 @@ def main() -> None:
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    main()
+    # v2 is now on-policy SafeSteer-style distillation; keep this file as a
+    # stable entrypoint name for existing shell scripts.
+    from train_v2_onpolicy import main as onpolicy_main
+
+    onpolicy_main()
