@@ -1231,6 +1231,7 @@ def localization_probe_run(args: argparse.Namespace, accelerator: Accelerator, t
 
     # Probe at step=0 (implicit localization diagnostic for initial mask).
     global_step = 0
+    # gradually increase the difficulty by masking more, e.g. ablating across more layers/tokens
     layer_fraction = curriculum_fraction(
         global_step,
         start=args.layer_fraction_start,
