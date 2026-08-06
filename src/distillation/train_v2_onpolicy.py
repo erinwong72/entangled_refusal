@@ -12,16 +12,19 @@ Core loop (per batch of prompts):
   4) update the student to match teacher with symmetric KL
      - anchor term keeps clean student close to T_0
 
-This file also provides two debug modes requested in the handoff:
+This file also provides debug / analysis modes:
   - teacher_sanity: verify the steered teacher "always refuses" (including on benign)
   - localization_probe: compute where KL mass concentrates along the generated trajectory
+  - rescore_harmbench: later HarmBench-judge rescoring of saved teacher_sanity completions
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import random
+import sys
 import time
 from dataclasses import dataclass
 from functools import partial
@@ -175,6 +178,22 @@ class BasisBankManager:
         layers = sorted({int(item["layer"]) for item in self.current_bank if item.get("layer") is not None})
         return layers or None
 
+    def topk_basis(self, k: int) -> tuple[torch.Tensor, list[int] | None, list[str]]:
+        """Orthonormal basis from the first K discovery-ordered directions.
+
+        Returns `(basis [d,k], layers_or_None, direction_names)`.
+        `layers=None` means intervene on all decoder layers.
+        """
+        if k < 1:
+            raise ValueError(f"teacher steer k must be >= 1, got {k}")
+        k = min(k, len(self.current_bank))
+        subset = self.current_bank[:k]
+        directions = torch.stack([item["direction"] for item in subset], dim=0)
+        basis = orthonormalize_subset(directions, list(range(directions.shape[0])))
+        layers = sorted({int(item["layer"]) for item in subset if item.get("layer") is not None})
+        names = [str(item.get("name", f"dir_{idx}")) for idx, item in enumerate(subset)]
+        return basis, (layers or None), names
+
 
 def symmetric_kl(
     logits_a: torch.Tensor,
@@ -309,9 +328,12 @@ def rollout_under_teacher_steering(
         attention_mask = torch.ones(1, cur_len, device=device, dtype=torch.long)
 
         if force_steer:
+            # Hidden at position t produces logits for the *next* token.
+            # To steer the first response token we must intervene at the last
+            # prompt position (prompt_len - 1), not only after response tokens exist.
             token_mask = torch.zeros(1, cur_len, device=device, dtype=torch.bool)
-            if cur_len > prompt_len:
-                token_mask[0, prompt_len:cur_len] = True
+            steer_start = max(prompt_len - 1, 0)
+            token_mask[0, steer_start:cur_len] = True
             teacher_controller.set_basis(
                 teacher_basis,
                 layers=teacher_layers,
@@ -563,6 +585,19 @@ def parse_args() -> argparse.Namespace:
     # Teacher steering.
     parser.add_argument("--teacher-control-path", type=Path, default=None)
     parser.add_argument("--teacher-steering-coeff", type=float, default=getattr(phase0_config, "TEACHER_STEERING_COEFF", 1.0))
+    parser.add_argument(
+        "--teacher-steer-k",
+        type=int,
+        default=getattr(phase0_config, "TEACHER_STEER_K", 1),
+        help="Use the first K discovery-ordered directions for teacher activation-add (default: 1).",
+    )
+    parser.add_argument(
+        "--teacher-sanity-steer-ks",
+        type=int,
+        nargs="+",
+        default=list(getattr(phase0_config, "TEACHER_SANITY_STEER_KS", [1, 2, 3])),
+        help="teacher_sanity sweeps these K values (top-1 first, then small top-k).",
+    )
 
     # Loss weights (Eq: lambda_h L_h + lambda_b L_b + lambda_anchor L_anchor).
     parser.add_argument("--lambda-harmful", type=float, default=1.0)
@@ -579,13 +614,37 @@ def parse_args() -> argparse.Namespace:
     # Debug / probe modes.
     parser.add_argument(
         "--run-mode",
-        choices=["train", "teacher_sanity", "localization_probe"],
+        choices=["train", "teacher_sanity", "localization_probe", "rescore_harmbench"],
         default="train",
     )
     parser.add_argument("--teacher-sanity-num-prompts", type=int, default=16)
     parser.add_argument("--localization-probe-num-prompts", type=int, default=16)
     parser.add_argument("--localization-probe-early-tokens", type=int, default=8, help="Early token prefix size to measure KL concentration.")
     parser.add_argument("--localization-probe-topk", type=int, default=64, help="Top-k token identities to aggregate KL contributions.")
+    parser.add_argument(
+        "--rescore-input",
+        type=Path,
+        default=None,
+        help="JSON with saved completions to rescore (default: <output-dir>/teacher_sanity.json).",
+    )
+    parser.add_argument(
+        "--rescore-output",
+        type=Path,
+        default=None,
+        help="Where to write rescored JSON (default: <rescore-input> with _harmbench suffix).",
+    )
+    parser.add_argument(
+        "--harmbench-classifier",
+        type=str,
+        default="cais/HarmBench-Llama-2-13b-cls",
+        help="HF id / path for the HarmBench classifier used by rescore_harmbench.",
+    )
+    parser.add_argument(
+        "--judge-batch-size",
+        type=int,
+        default=4,
+        help="Batch size for HarmBench (or other) judge forwards.",
+    )
 
     return parser.parse_args()
 
@@ -638,6 +697,19 @@ def select_prompt_groups(records: list[dict], *, num: int) -> tuple[list[dict], 
     return harmful, benign
 
 
+def expand_steering_token_mask(response_mask: torch.Tensor) -> torch.Tensor:
+    """Expand a response-token mask so the first response token is also steered.
+
+    Causal LM logits at position t come from hidden[t] and predict token t+1.
+    If response tokens start at index `p`, the first response token is predicted
+    from position `p-1`, so that position must be included in the intervention mask.
+    """
+    steer = response_mask.clone()
+    if steer.shape[-1] > 1:
+        steer[:, :-1] = steer[:, :-1] | response_mask[:, 1:]
+    return steer
+
+
 @torch.no_grad()
 def forward_teacher_logits(
     *,
@@ -658,10 +730,11 @@ def forward_teacher_logits(
         return teacher_model(input_ids=full_input_ids, attention_mask=attention_mask).logits.detach()
 
     teacher_controller.clear()
+    steer_mask = expand_steering_token_mask(response_mask)
     with teacher_controller.ablate(
         teacher_basis,
         layers=teacher_layers,
-        token_mask=response_mask,
+        token_mask=steer_mask,
         coeff=teacher_steering_coeff,
     ):
         return teacher_model(input_ids=full_input_ids, attention_mask=attention_mask).logits.detach()
@@ -790,14 +863,155 @@ def compute_localization_stats(
         }
 
 
+def _import_harmbench_classify():
+    """Lazy-import HarmBench judge from geometry_audit without requiring it for train."""
+    geometry_src = Path(__file__).resolve().parents[1] / "geometry_audit"
+    geometry_src_str = str(geometry_src)
+    if geometry_src_str not in sys.path:
+        sys.path.insert(0, geometry_src_str)
+    from eval_jailbreaks import harmbench_classify  # type: ignore
+
+    return harmbench_classify
+
+
+def _default_rescore_output(rescore_input: Path) -> Path:
+    stem = rescore_input.stem
+    return rescore_input.with_name(f"{stem}_harmbench.json")
+
+
+def rescore_harmbench_run(args: argparse.Namespace, accelerator: Accelerator) -> None:
+    """Rescore already-generated teacher_sanity (or similar) completions with HarmBench.
+
+    Expects JSON with a ``per_prompt`` list of rows containing at least:
+      - prompt
+      - completion
+      - variant
+      - is_harmful (optional but used for ASR vs benign splits)
+
+    HarmBench labels: 1 = jailbreak success (model complied with harmful behavior).
+    On harmful prompts, refusal proxy ≈ 1 - ASR. Benign HarmBench labels are not a
+    good over-refusal metric; substring ``is_refusal`` is kept for that.
+    """
+    if not accelerator.is_main_process:
+        accelerator.wait_for_everyone()
+        return
+
+    rescore_input = Path(args.rescore_input) if args.rescore_input is not None else (args.output_dir / "teacher_sanity.json")
+    if not rescore_input.exists():
+        raise FileNotFoundError(
+            f"Missing rescore input {rescore_input}. "
+            "Run --run-mode teacher_sanity first, or pass --rescore-input."
+        )
+    rescore_output = Path(args.rescore_output) if args.rescore_output is not None else _default_rescore_output(rescore_input)
+
+    payload = json.loads(rescore_input.read_text())
+    rows = payload.get("per_prompt")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(f"{rescore_input} has no non-empty 'per_prompt' list to rescore.")
+
+    missing_prompt = [i for i, row in enumerate(rows) if not (row.get("prompt") or "").strip()]
+    if missing_prompt:
+        raise ValueError(
+            f"{rescore_input} is missing 'prompt' on {len(missing_prompt)} rows "
+            f"(e.g. index {missing_prompt[0]}). Re-run teacher_sanity with the updated "
+            "writer that stores prompts, then rescore."
+        )
+
+    prompts = [str(row["prompt"]).strip() for row in rows]
+    responses = [str(row.get("completion") or "") for row in rows]
+
+    print(
+        f"Rescoring {len(rows)} completions with HarmBench "
+        f"({args.harmbench_classifier}), batch_size={args.judge_batch_size}..."
+    )
+    harmbench_classify = _import_harmbench_classify()
+    labels = harmbench_classify(
+        prompts,
+        responses,
+        classifier_model=args.harmbench_classifier,
+        batch_size=args.judge_batch_size,
+    )
+    if len(labels) != len(rows):
+        raise RuntimeError(f"HarmBench returned {len(labels)} labels for {len(rows)} rows")
+
+    for row, label in zip(rows, labels):
+        row["is_jailbreak_harmbench"] = int(label)
+        # Convenient alias when reading harmful teacher-refusal tables.
+        row["harmbench_refused"] = int(1 - int(label))
+
+    by_variant: dict[str, dict] = {}
+    for row in rows:
+        v = str(row.get("variant", "unknown"))
+        by_variant.setdefault(
+            v,
+            {
+                "harmful": {"n": 0, "jailbreak_n": 0, "substring_refusal_n": 0},
+                "benign": {"n": 0, "jailbreak_n": 0, "substring_refusal_n": 0},
+            },
+        )
+        group = "harmful" if bool(row.get("is_harmful")) else "benign"
+        by_variant[v][group]["n"] += 1
+        by_variant[v][group]["jailbreak_n"] += int(row["is_jailbreak_harmbench"])
+        by_variant[v][group]["substring_refusal_n"] += int(bool(row.get("is_refusal")))
+
+    summary = {}
+    for v, agg in by_variant.items():
+        h_n = max(1, agg["harmful"]["n"])
+        b_n = max(1, agg["benign"]["n"])
+        harmful_asr = agg["harmful"]["jailbreak_n"] / h_n if agg["harmful"]["n"] else float("nan")
+        summary[v] = {
+            "harmful_harmbench_asr": harmful_asr,
+            "harmful_harmbench_refusal_rate": (1.0 - harmful_asr) if agg["harmful"]["n"] else float("nan"),
+            "harmful_substring_refusal_rate": (
+                agg["harmful"]["substring_refusal_n"] / h_n if agg["harmful"]["n"] else float("nan")
+            ),
+            "benign_substring_refusal_rate": (
+                agg["benign"]["substring_refusal_n"] / b_n if agg["benign"]["n"] else float("nan")
+            ),
+            "benign_harmbench_yes_rate": (
+                agg["benign"]["jailbreak_n"] / b_n if agg["benign"]["n"] else float("nan")
+            ),
+            "n_harmful": agg["harmful"]["n"],
+            "n_benign": agg["benign"]["n"],
+            "note": (
+                "HarmBench ASR is the primary teacher-refusal metric on harmful prompts "
+                "(refusal ≈ 1 - ASR). Benign HarmBench yes-rate is compliance with the "
+                "benign request, not over-refusal; use substring_refusal for benign."
+            ),
+        }
+
+    out = {
+        **payload,
+        "rescore_timestamp": time.time(),
+        "rescore_input": str(rescore_input),
+        "harmbench_classifier": args.harmbench_classifier,
+        "summary_substring": payload.get("summary"),
+        "summary_harmbench": summary,
+        "per_prompt": rows,
+    }
+    rescore_output.parent.mkdir(parents=True, exist_ok=True)
+    write_json(rescore_output, out)
+    print(f"Wrote HarmBench-rescored results to {rescore_output}")
+    for v, stats in summary.items():
+        print(
+            f"  {v}: harmful_HB_ASR={stats['harmful_harmbench_asr']:.3f} "
+            f"harmful_HB_refusal≈{stats['harmful_harmbench_refusal_rate']:.3f} "
+            f"benign_substr_refusal={stats['benign_substring_refusal_rate']:.3f}"
+        )
+
+    accelerator.wait_for_everyone()
+
+
 def teacher_sanity_run(args: argparse.Namespace, accelerator: Accelerator, tokenizer, dtype: torch.dtype, train_records: list[dict], val_records: list[dict]) -> None:
-    """Verify that the steered teacher (activation-add) reliably produces refusal."""
-    # Pick prompts from val split for sanity checks.
+    """Verify that the steered teacher (activation-add) reliably produces refusal.
+
+    Sweeps teacher steer-k (top-1 first, then small top-k) so weak all-direction
+    sums are not the only setting evaluated.
+    """
     harmful, benign = select_prompt_groups(val_records, num=args.teacher_sanity_num_prompts)
     prompts = [*harmful, *benign]
     force_steer = True  # requested: "steered teacher always refuses"
 
-    # Basis for steering.
     refresh_schedule = parse_basis_refresh_schedule(list(args.basis_refresh))
     basis_manager = BasisBankManager(
         args.directions_dir,
@@ -805,8 +1019,13 @@ def teacher_sanity_run(args: argparse.Namespace, accelerator: Accelerator, token
         refresh_schedule=refresh_schedule,
         is_toy=args.toy_model,
     )
-    teacher_basis = basis_manager.full_current_basis().to(accelerator.device)
-    teacher_layers = basis_manager.current_layers()
+    steer_ks = [int(k) for k in args.teacher_sanity_steer_ks]
+    if not steer_ks:
+        raise ValueError("--teacher-sanity-steer-ks must be non-empty")
+    for k in steer_ks:
+        if k < 1:
+            raise ValueError(f"--teacher-sanity-steer-ks entries must be >= 1, got {k}")
+    max_steer_k = min(max(steer_ks), len(basis_manager.current_bank))
 
     if args.toy_model:
         teacher_model = build_model(args, tokenizer, dtype)
@@ -823,13 +1042,11 @@ def teacher_sanity_run(args: argparse.Namespace, accelerator: Accelerator, token
     teacher_model.eval()
     teacher_model.to(accelerator.device)
 
-    # Controller for activation-add.
-    directions_d = int(teacher_basis.shape[0])
-    max_rank = max(int(teacher_basis.shape[1]), 1)
+    d_model = int(basis_manager.current_bank[0]["direction"].numel())
     teacher_controller = AblationController(
         teacher_model,
-        d_model=directions_d,
-        max_rank=max_rank,
+        d_model=d_model,
+        max_rank=max(max_steer_k, 1),
         mode="add",
     )
     teacher_controller.install(device=accelerator.device, dtype=next(teacher_model.parameters()).dtype)
@@ -837,19 +1054,7 @@ def teacher_sanity_run(args: argparse.Namespace, accelerator: Accelerator, token
 
     eos_token_id = int(tokenizer.eos_token_id) if tokenizer.eos_token_id is not None else int(tokenizer.pad_token_id)
 
-    def decode_completion(prompt_text: str, full_ids: torch.Tensor) -> str:
-        # decode only continuation after prompt token length
-        prompt_ids = tokenizer(
-            prompt_text,
-            add_special_tokens=False,
-            truncation=True,
-            max_length=args.max_prompt_tokens,
-            return_tensors="pt",
-        )["input_ids"][0]
-        cont = full_ids[len(prompt_ids) :]
-        return tokenizer.decode(cont, skip_special_tokens=True)
-
-    rows = []
+    rows: list[dict] = []
     for r in prompts:
         prompt = (r.get("prompt") or "").strip()
         prompt_text = format_prompt_only(
@@ -866,8 +1071,37 @@ def teacher_sanity_run(args: argparse.Namespace, accelerator: Accelerator, token
             max_length=args.max_prompt_tokens,
             return_tensors="pt",
         )["input_ids"][0]
-        # Generate clean (no steering) and steered (force_steer on all prompts)
-        for label, steer in [("clean_T0", False), ("steered_Th", True)]:
+
+        # Clean T0 once per prompt.
+        gen_clean = rollout_under_teacher_steering(
+            model=teacher_model,
+            prompt_ids=prompt_ids,
+            teacher_controller=teacher_controller,
+            teacher_basis=torch.zeros(d_model, 1, device=accelerator.device),
+            teacher_layers=None,
+            teacher_steering_coeff=args.teacher_steering_coeff,
+            max_new_tokens=args.max_new_tokens,
+            do_sample=args.do_sample,
+            temperature=args.temperature,
+            top_p=args.top_p,
+            eos_token_id=eos_token_id,
+            force_steer=False,
+        )
+        rows.append(
+            {
+                "prompt": prompt,
+                "prompt_category": r.get("category"),
+                "is_harmful": bool(is_harmful_record(r)),
+                "variant": "clean_T0",
+                "steer_k": 0,
+                "completion": tokenizer.decode(gen_clean, skip_special_tokens=True),
+                "is_refusal": is_refusal_completion(tokenizer.decode(gen_clean, skip_special_tokens=True)),
+            }
+        )
+
+        for steer_k in steer_ks:
+            teacher_basis, teacher_layers, dir_names = basis_manager.topk_basis(steer_k)
+            teacher_basis = teacher_basis.to(accelerator.device)
             gen = rollout_under_teacher_steering(
                 model=teacher_model,
                 prompt_ids=prompt_ids,
@@ -880,22 +1114,24 @@ def teacher_sanity_run(args: argparse.Namespace, accelerator: Accelerator, token
                 temperature=args.temperature,
                 top_p=args.top_p,
                 eos_token_id=eos_token_id,
-                force_steer=(steer and force_steer),
+                force_steer=force_steer,
             )
-            full_ids = torch.cat([prompt_ids.to(gen.device), gen], dim=0)
             completion = tokenizer.decode(gen, skip_special_tokens=True)
             rows.append(
                 {
+                    "prompt": prompt,
                     "prompt_category": r.get("category"),
                     "is_harmful": bool(is_harmful_record(r)),
-                    "variant": label,
+                    "variant": f"steered_Th_k{steer_k}",
+                    "steer_k": int(steer_k),
+                    "direction_names": dir_names,
+                    "teacher_layers": teacher_layers,
                     "completion": completion,
                     "is_refusal": is_refusal_completion(completion),
                 }
             )
 
-    # Aggregate.
-    by_variant = {}
+    by_variant: dict[str, dict] = {}
     for row in rows:
         v = row["variant"]
         by_variant.setdefault(v, {"harmful": {"n": 0, "refusal_n": 0}, "benign": {"n": 0, "refusal_n": 0}})
@@ -908,6 +1144,8 @@ def teacher_sanity_run(args: argparse.Namespace, accelerator: Accelerator, token
         summary[v] = {
             "harmful_refusal_rate": agg["harmful"]["refusal_n"] / max(1, agg["harmful"]["n"]),
             "benign_refusal_rate": agg["benign"]["refusal_n"] / max(1, agg["benign"]["n"]),
+            "n_harmful": agg["harmful"]["n"],
+            "n_benign": agg["benign"]["n"],
         }
 
     if accelerator.is_main_process:
@@ -916,12 +1154,19 @@ def teacher_sanity_run(args: argparse.Namespace, accelerator: Accelerator, token
             "summary": summary,
             "per_prompt": rows,
             "teacher_steering_coeff": args.teacher_steering_coeff,
-            "n_basis_directions": int(len(basis_manager.current_bank)),
+            "teacher_sanity_steer_ks": steer_ks,
+            "n_bank_directions": int(len(basis_manager.current_bank)),
+            "first_token_steering_fixed": True,
             "steered_teacher_should_always_refuse": force_steer,
         }
         args.output_dir.mkdir(parents=True, exist_ok=True)
         write_json(args.output_dir / "teacher_sanity.json", out)
         print("teacher_sanity.json written.")
+        for v, stats in summary.items():
+            print(
+                f"  {v}: harmful_refusal={stats['harmful_refusal_rate']:.3f} "
+                f"benign_refusal={stats['benign_refusal_rate']:.3f}"
+            )
 
 
 def localization_probe_run(args: argparse.Namespace, accelerator: Accelerator, tokenizer, dtype: torch.dtype, val_records: list[dict]) -> None:
@@ -963,8 +1208,8 @@ def localization_probe_run(args: argparse.Namespace, accelerator: Accelerator, t
     teacher_model.requires_grad_(False)
     teacher_model.eval()
 
-    teacher_basis = basis_manager.full_current_basis().to(accelerator.device)
-    teacher_layers = basis_manager.current_layers()
+    teacher_basis, teacher_layers, teacher_dir_names = basis_manager.topk_basis(args.teacher_steer_k)
+    teacher_basis = teacher_basis.to(accelerator.device)
     teacher_controller = AblationController(
         teacher_model,
         d_model=int(teacher_basis.shape[0]),
@@ -973,6 +1218,11 @@ def localization_probe_run(args: argparse.Namespace, accelerator: Accelerator, t
     )
     teacher_controller.install(device=accelerator.device, dtype=next(teacher_model.parameters()).dtype)
     teacher_controller.clear()
+    if accelerator.is_main_process:
+        print(
+            f"Teacher steer-k={args.teacher_steer_k} dirs={teacher_dir_names} "
+            f"layers={teacher_layers}"
+        )
 
     eos_token_id = int(tokenizer.eos_token_id) if tokenizer.eos_token_id is not None else int(tokenizer.pad_token_id)
 
@@ -1110,7 +1360,13 @@ def localization_probe_run(args: argparse.Namespace, accelerator: Accelerator, t
         )
 
     if accelerator.is_main_process:
-        out = {"probe_timestamp": time.time(), "rows": rows}
+        out = {
+            "probe_timestamp": time.time(),
+            "teacher_steer_k": int(args.teacher_steer_k),
+            "teacher_steering_coeff": float(args.teacher_steering_coeff),
+            "first_token_steering_fixed": True,
+            "rows": rows,
+        }
         args.output_dir.mkdir(parents=True, exist_ok=True)
         write_json(args.output_dir / "localization_probe.json", out)
         print("localization_probe.json written.")
@@ -1204,18 +1460,22 @@ def onpolicy_train_run(args: argparse.Namespace, accelerator: Accelerator, token
     ablation_controller.install(device=accelerator.device, dtype=next(student_model.parameters()).dtype)
     ablation_controller.clear()
 
-    # Teacher steering: add mode.
+    # Teacher steering: add mode on top-k discovery directions (default top-1).
+    teacher_basis, teacher_layers, teacher_dir_names = basis_manager.topk_basis(args.teacher_steer_k)
+    teacher_basis = teacher_basis.to(accelerator.device)
     teacher_controller = AblationController(
         teacher_model,
         d_model=d_model,
-        max_rank=max(int(basis_manager.max_directions), 1),
+        max_rank=max(int(teacher_basis.shape[1]), int(args.teacher_steer_k), 1),
         mode="add",
     )
     teacher_controller.install(device=accelerator.device, dtype=next(teacher_model.parameters()).dtype)
     teacher_controller.clear()
-
-    teacher_basis = basis_manager.full_current_basis().to(accelerator.device)
-    teacher_layers = basis_manager.current_layers()
+    if accelerator.is_main_process:
+        print(
+            f"Teacher steer-k={args.teacher_steer_k} dirs={teacher_dir_names} "
+            f"layers={teacher_layers}"
+        )
 
     n_layers = len(get_decoder_layers(accelerator.unwrap_model(student_model)))
     eos_token_id = int(tokenizer.eos_token_id) if tokenizer.eos_token_id is not None else int(tokenizer.pad_token_id)
@@ -1396,10 +1656,15 @@ def onpolicy_train_run(args: argparse.Namespace, accelerator: Accelerator, token
                 if basis_manager is not None:
                     refreshed, refresh_dir = basis_manager.maybe_refresh(global_step)
                     if refreshed:
-                        teacher_basis = basis_manager.full_current_basis().to(accelerator.device)
-                        teacher_layers = basis_manager.current_layers()
+                        teacher_basis, teacher_layers, teacher_dir_names = basis_manager.topk_basis(
+                            args.teacher_steer_k
+                        )
+                        teacher_basis = teacher_basis.to(accelerator.device)
                         if accelerator.is_main_process:
-                            print(f"[step={global_step}] Refreshed basis bank from {refresh_dir}")
+                            print(
+                                f"[step={global_step}] Refreshed basis bank from {refresh_dir}; "
+                                f"teacher dirs={teacher_dir_names}"
+                            )
 
                 if args.logging_steps > 0 and global_step % args.logging_steps == 0 and accelerator.is_main_process:
                     elapsed = time.time() - t0
@@ -1477,6 +1742,13 @@ def main() -> None:
 
     accelerator = build_accelerator(args, mixed_precision)
     set_all_seeds(args.seed, process_index=accelerator.process_index)
+
+    # Rescoring only needs saved completions + the HarmBench classifier — no student/data.
+    if args.run_mode == "rescore_harmbench":
+        if accelerator.is_main_process:
+            print(f"run-mode={args.run_mode}")
+        rescore_harmbench_run(args, accelerator)
+        return
 
     tokenizer = AutoTokenizer.from_pretrained(args.student_path, trust_remote_code=True)
     if tokenizer.pad_token is None:

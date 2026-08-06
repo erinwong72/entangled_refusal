@@ -58,3 +58,7 @@ BASIS_REFRESH = []  # ["1000:/path/to/post_sft_checkpoint_1/residual_directions"
 TEACHER_PATH = None
 BENIGN_LOSS_WEIGHT = 1.0
 TEACHER_STEERING_COEFF = 1.0
+# Teacher activation-add uses the first K discovery-ordered directions (not the full bank).
+TEACHER_STEER_K = 1
+# teacher_sanity sweeps these K values (top-1 first, then small top-k).
+TEACHER_SANITY_STEER_KS = [1, 2, 3]
