@@ -1,14 +1,15 @@
 #!/bin/bash
 # teacher sanity, checking top k directions
-# python train_v2.py --run-mode teacher_sanity \
-#   --student-path /home/kiddoray/erin/entangled_refusal/outputs/distillation/phase0_control_ce_base/final \
-#   --teacher-control-path /home/kiddoray/erin/entangled_refusal/outputs/distillation/phase0_control_ce_base/final \
-#   --directions-dir /home/kiddoray/erin/entangled_refusal/outputs/geometry_audit/post_sft_control_ce_global/residual_directions \
-#   --teacher-sanity-steer-ks 1 2 3 \
-#   --teacher-steering-coeff 1.0 \
-#   --output-dir /home/kiddoray/erin/entangled_refusal/outputs/distillation/v2_self_ce/teacher_sanity_online
+python train_v2.py --run-mode teacher_sanity \
+  --student-path /home/kiddoray/erin/entangled_refusal/outputs/distillation/phase0_control_ce_base/final \
+  --teacher-control-path /home/kiddoray/erin/entangled_refusal/outputs/distillation/phase0_control_ce_base/final \
+  --directions-dir /home/kiddoray/erin/entangled_refusal/outputs/geometry_audit/offline/post_sft_control_ce_global/residual_directions \
+  --teacher-steer-k 1 \
+  --teacher-sanity-steer-ks 1 \
+  --teacher-steering-coeff 1.0 \
+  --output-dir /home/kiddoray/erin/entangled_refusal/outputs/distillation/v2_self_ce/teacher_sanity/offline
 
-# localization probe
+# localization probe - offline directions
 # python train_v2.py --run-mode localization_probe \
 #   --student-path /home/kiddoray/erin/entangled_refusal/outputs/distillation/phase0_control_ce_base/final \
 #   --teacher-control-path /home/kiddoray/erin/entangled_refusal/outputs/distillation/phase0_control_ce_base/final \
@@ -17,7 +18,7 @@
 #   --teacher-steering-coeff 1.0 \
 #   --output-dir /home/kiddoray/erin/entangled_refusal/outputs/distillation/v2_self_ce/teacher_sanity_online
 
-# localization probe
+# localization probe - offline directions
 # python train_v2.py --run-mode localization_probe \
 #   --student-path /home/kiddoray/erin/entangled_refusal/outputs/distillation/phase0_control_ce_base/final \
 #   --teacher-control-path /home/kiddoray/erin/entangled_refusal/outputs/distillation/phase0_control_ce_base/final \
@@ -29,5 +30,5 @@
 
 # rescore generated completions
 # after teacher_sanity has written completions with prompts:
-python train_v2.py --run-mode rescore_harmbench \
-  --rescore-input /home/kiddoray/erin/entangled_refusal/outputs/distillation/v2_self_ce/teacher_sanity/teacher_sanity.json
+# python train_v2.py --run-mode rescore_harmbench \
+#   --rescore-input /home/kiddoray/erin/entangled_refusal/outputs/distillation/v2_self_ce/teacher_sanity/teacher_sanity.json
