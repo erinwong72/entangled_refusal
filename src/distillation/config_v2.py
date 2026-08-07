@@ -57,8 +57,8 @@ PREVIOUS_BASIS_PROB = 0.10
 BASIS_REFRESH = []  # ["1000:/path/to/post_sft_checkpoint_1/residual_directions", ...]
 TEACHER_PATH = None
 BENIGN_LOSS_WEIGHT = 1.0
+# Teacher ActAdd (SafeSteer-style): one vector at its discovery layer, all tokens.
 TEACHER_STEERING_COEFF = 1.0
-# Teacher activation-add uses the first K discovery-ordered directions (not the full bank).
 TEACHER_STEER_K = 1
-# teacher_sanity sweeps these K values (top-1 first, then small top-k).
+# teacher_sanity can still sweep small K for ablation; prefer starting with 1.
 TEACHER_SANITY_STEER_KS = [1, 2, 3]

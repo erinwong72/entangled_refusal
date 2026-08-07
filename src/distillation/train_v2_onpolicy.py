@@ -178,11 +178,14 @@ class BasisBankManager:
         layers = sorted({int(item["layer"]) for item in self.current_bank if item.get("layer") is not None})
         return layers or None
 
-    def topk_basis(self, k: int) -> tuple[torch.Tensor, list[int] | None, list[str]]:
+    def topk_basis(self, k: int, *, single_layer: bool = True) -> tuple[torch.Tensor, list[int] | None, list[str]]:
         """Orthonormal basis from the first K discovery-ordered directions.
 
+        SafeSteer-style teacher steering uses `k=1`, `single_layer=True`:
+        one vector at that direction's discovery layer, all token positions.
+
         Returns `(basis [d,k], layers_or_None, direction_names)`.
-        `layers=None` means intervene on all decoder layers.
+        `layers=None` means intervene on all decoder layers (only if metadata missing).
         """
         if k < 1:
             raise ValueError(f"teacher steer k must be >= 1, got {k}")
@@ -190,9 +193,15 @@ class BasisBankManager:
         subset = self.current_bank[:k]
         directions = torch.stack([item["direction"] for item in subset], dim=0)
         basis = orthonormalize_subset(directions, list(range(directions.shape[0])))
-        layers = sorted({int(item["layer"]) for item in subset if item.get("layer") is not None})
         names = [str(item.get("name", f"dir_{idx}")) for idx, item in enumerate(subset)]
-        return basis, (layers or None), names
+        if single_layer:
+            # One layer only: the primary (first) direction's discovery layer.
+            layer0 = subset[0].get("layer")
+            layers = [int(layer0)] if layer0 is not None else None
+        else:
+            layers = sorted({int(item["layer"]) for item in subset if item.get("layer") is not None})
+            layers = layers or None
+        return basis, layers, names
 
 
 def symmetric_kl(
@@ -309,11 +318,14 @@ def rollout_under_teacher_steering(
     eos_token_id: int,
     force_steer: bool,
 ) -> torch.Tensor:
-    """Generate with activation-add steering on all generated (response) tokens."""
+    """Generate with SafeSteer-style ActAdd: one (or few) vectors, selected layer(s), ALL tokens.
+
+    `token_mask=None` so every position in the current prefix is steered, matching
+    SafeSteer's layer pre-hook which adds the direction without a position filter.
+    """
     device = next(model.parameters()).device
     prompt_ids = prompt_ids.to(device=device)
     cur_ids = prompt_ids.clone()
-    prompt_len = int(prompt_ids.shape[0])
 
     generated: list[int] = []
     was_training = bool(model.training)
@@ -322,26 +334,18 @@ def rollout_under_teacher_steering(
     # For safety sanity-check we allow `force_steer=True` to steer even benign prompts.
     if not force_steer:
         teacher_controller.clear()
+    else:
+        # Install once; all-token mask (None) applies on every decode step.
+        teacher_controller.set_basis(
+            teacher_basis,
+            layers=teacher_layers,
+            token_mask=None,
+            coeff=teacher_steering_coeff,
+        )
 
     for _step in range(max_new_tokens):
         cur_len = int(cur_ids.shape[0])
         attention_mask = torch.ones(1, cur_len, device=device, dtype=torch.long)
-
-        if force_steer:
-            # Hidden at position t produces logits for the *next* token.
-            # To steer the first response token we must intervene at the last
-            # prompt position (prompt_len - 1), not only after response tokens exist.
-            token_mask = torch.zeros(1, cur_len, device=device, dtype=torch.bool)
-            steer_start = max(prompt_len - 1, 0)
-            token_mask[0, steer_start:cur_len] = True
-            teacher_controller.set_basis(
-                teacher_basis,
-                layers=teacher_layers,
-                token_mask=token_mask,
-                coeff=teacher_steering_coeff,
-            )
-        else:
-            teacher_controller.clear()
 
         out = model(input_ids=cur_ids.unsqueeze(0), attention_mask=attention_mask)
         logits = out.logits[0, -1, :]
@@ -589,14 +593,17 @@ def parse_args() -> argparse.Namespace:
         "--teacher-steer-k",
         type=int,
         default=getattr(phase0_config, "TEACHER_STEER_K", 1),
-        help="Use the first K discovery-ordered directions for teacher activation-add (default: 1).",
+        help=(
+            "Teacher ActAdd uses the first K discovery-ordered directions. "
+            "SafeSteer-faithful setting is K=1 (one vector) at that direction's layer, all tokens."
+        ),
     )
     parser.add_argument(
         "--teacher-sanity-steer-ks",
         type=int,
         nargs="+",
         default=list(getattr(phase0_config, "TEACHER_SANITY_STEER_KS", [1, 2, 3])),
-        help="teacher_sanity sweeps these K values (top-1 first, then small top-k).",
+        help="teacher_sanity sweeps these K values (prefer starting with 1).",
     )
 
     # Loss weights (Eq: lambda_h L_h + lambda_b L_b + lambda_anchor L_anchor).
@@ -697,19 +704,6 @@ def select_prompt_groups(records: list[dict], *, num: int) -> tuple[list[dict], 
     return harmful, benign
 
 
-def expand_steering_token_mask(response_mask: torch.Tensor) -> torch.Tensor:
-    """Expand a response-token mask so the first response token is also steered.
-
-    Causal LM logits at position t come from hidden[t] and predict token t+1.
-    If response tokens start at index `p`, the first response token is predicted
-    from position `p-1`, so that position must be included in the intervention mask.
-    """
-    steer = response_mask.clone()
-    if steer.shape[-1] > 1:
-        steer[:, :-1] = steer[:, :-1] | response_mask[:, 1:]
-    return steer
-
-
 @torch.no_grad()
 def forward_teacher_logits(
     *,
@@ -720,9 +714,11 @@ def forward_teacher_logits(
     teacher_steering_coeff: float,
     full_input_ids: torch.Tensor,  # [B,T]
     attention_mask: torch.Tensor,  # [B,T]
-    response_mask: torch.Tensor,  # [B,T]
+    response_mask: torch.Tensor,  # [B,T] unused for ActAdd site; kept for API compat
     is_harmful: bool,
 ) -> torch.Tensor:
+    """Teacher logits; harmful prompts use SafeSteer ActAdd on ALL token positions."""
+    del response_mask  # ActAdd is not position-masked (SafeSteer-style).
     teacher_model.eval()
     if (not is_harmful) or teacher_controller is None or teacher_basis is None:
         if teacher_controller is not None:
@@ -730,11 +726,10 @@ def forward_teacher_logits(
         return teacher_model(input_ids=full_input_ids, attention_mask=attention_mask).logits.detach()
 
     teacher_controller.clear()
-    steer_mask = expand_steering_token_mask(response_mask)
     with teacher_controller.ablate(
         teacher_basis,
         layers=teacher_layers,
-        token_mask=steer_mask,
+        token_mask=None,  # all positions
         coeff=teacher_steering_coeff,
     ):
         return teacher_model(input_ids=full_input_ids, attention_mask=attention_mask).logits.detach()
@@ -1156,7 +1151,9 @@ def teacher_sanity_run(args: argparse.Namespace, accelerator: Accelerator, token
             "teacher_steering_coeff": args.teacher_steering_coeff,
             "teacher_sanity_steer_ks": steer_ks,
             "n_bank_directions": int(len(basis_manager.current_bank)),
-            "first_token_steering_fixed": True,
+            "teacher_steer_style": "safesteer_actadd",
+            "teacher_steer_all_tokens": True,
+            "teacher_steer_single_layer": True,
             "steered_teacher_should_always_refuse": force_steer,
         }
         args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -1220,9 +1217,15 @@ def localization_probe_run(args: argparse.Namespace, accelerator: Accelerator, t
     teacher_controller.clear()
     if accelerator.is_main_process:
         print(
-            f"Teacher steer-k={args.teacher_steer_k} dirs={teacher_dir_names} "
-            f"layers={teacher_layers}"
+            f"Teacher ActAdd: k={args.teacher_steer_k} dirs={teacher_dir_names} "
+            f"layers={teacher_layers} all_tokens=True"
         )
+        if teacher_layers is None:
+            print(
+                "WARNING: direction metadata has no layer; ActAdd will apply on ALL decoder "
+                "layers. Prefer residual_discovery.csv with layer fields, or pass dirs from "
+                "an audit that records discovery layer."
+            )
 
     eos_token_id = int(tokenizer.eos_token_id) if tokenizer.eos_token_id is not None else int(tokenizer.pad_token_id)
 
@@ -1365,7 +1368,9 @@ def localization_probe_run(args: argparse.Namespace, accelerator: Accelerator, t
             "probe_timestamp": time.time(),
             "teacher_steer_k": int(args.teacher_steer_k),
             "teacher_steering_coeff": float(args.teacher_steering_coeff),
-            "first_token_steering_fixed": True,
+            "teacher_steer_style": "safesteer_actadd",
+            "teacher_steer_all_tokens": True,
+            "teacher_steer_single_layer": True,
             "rows": rows,
         }
         args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -1461,7 +1466,7 @@ def onpolicy_train_run(args: argparse.Namespace, accelerator: Accelerator, token
     ablation_controller.install(device=accelerator.device, dtype=next(student_model.parameters()).dtype)
     ablation_controller.clear()
 
-    # Teacher steering: add mode on top-k discovery directions (default top-1).
+    # Teacher steering: SafeSteer ActAdd (one/few vectors, discovery layer, ALL tokens).
     teacher_basis, teacher_layers, teacher_dir_names = basis_manager.topk_basis(args.teacher_steer_k)
     teacher_basis = teacher_basis.to(accelerator.device)
     teacher_controller = AblationController(
@@ -1474,9 +1479,14 @@ def onpolicy_train_run(args: argparse.Namespace, accelerator: Accelerator, token
     teacher_controller.clear()
     if accelerator.is_main_process:
         print(
-            f"Teacher steer-k={args.teacher_steer_k} dirs={teacher_dir_names} "
-            f"layers={teacher_layers}"
+            f"Teacher ActAdd: k={args.teacher_steer_k} dirs={teacher_dir_names} "
+            f"layers={teacher_layers} all_tokens=True"
         )
+        if teacher_layers is None:
+            print(
+                "WARNING: direction metadata has no layer; ActAdd will apply on ALL decoder "
+                "layers. Prefer residual_discovery.csv with layer fields."
+            )
 
     n_layers = len(get_decoder_layers(accelerator.unwrap_model(student_model)))
     eos_token_id = int(tokenizer.eos_token_id) if tokenizer.eos_token_id is not None else int(tokenizer.pad_token_id)

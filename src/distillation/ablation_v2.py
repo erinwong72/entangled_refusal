@@ -190,7 +190,12 @@ def project_out_subspace(hidden: torch.Tensor, basis: torch.Tensor) -> torch.Ten
 
 
 def add_subspace(hidden: torch.Tensor, basis: torch.Tensor, *, coeff: float = 1.0) -> torch.Tensor:
-    """Add the basis directions back into the hidden stream."""
+    """Add the basis directions into the hidden stream (SafeSteer-style ActAdd).
+
+    For a single column basis `[d, 1]` this is `hidden + coeff * unit(direction)`,
+    matching SafeSteer's `hidden + coeff * direction` after unit-normalization.
+    For `k>1`, columns are summed then re-unit-normalized before scaling.
+    """
     if basis.numel() == 0:
         return hidden
     b = basis.to(device=hidden.device, dtype=hidden.dtype)
@@ -293,7 +298,12 @@ class AblationController:
         )
         layers = get_decoder_layers(self.model)
 
-        def make_hook(layer_idx: int):
+        # SafeSteer ActAdd uses a forward *pre*-hook on the selected decoder
+        # layer (add into the residual stream entering that block). Projection
+        # ablation stays on post-hooks (layer outputs).
+        use_pre_hook = self.mode == "add"
+
+        def make_post_hook(layer_idx: int):
             controller = self
 
             def hook(_module, _inputs, output):
@@ -320,7 +330,41 @@ class AblationController:
 
             return hook
 
-        self._handles = [layer.register_forward_hook(make_hook(idx)) for idx, layer in enumerate(layers)]
+        def make_pre_hook(layer_idx: int):
+            controller = self
+
+            def hook(_module, inputs):
+                if controller._active_layers is not None and layer_idx not in controller._active_layers:
+                    return inputs
+                basis = controller._current_basis
+                if isinstance(inputs, tuple):
+                    hidden = inputs[0]
+                    steered = apply_intervention(
+                        hidden,
+                        basis,
+                        token_mask=controller._token_mask,
+                        mode=controller.mode,
+                        coeff=controller._coeff,
+                    )
+                    return (steered,) + inputs[1:]
+                return apply_intervention(
+                    inputs,
+                    basis,
+                    token_mask=controller._token_mask,
+                    mode=controller.mode,
+                    coeff=controller._coeff,
+                )
+
+            return hook
+
+        if use_pre_hook:
+            self._handles = [
+                layer.register_forward_pre_hook(make_pre_hook(idx)) for idx, layer in enumerate(layers)
+            ]
+        else:
+            self._handles = [
+                layer.register_forward_hook(make_post_hook(idx)) for idx, layer in enumerate(layers)
+            ]
 
     def remove(self) -> None:
         for handle in self._handles:
@@ -328,11 +372,15 @@ class AblationController:
         self._handles = []
 
     def clear(self) -> None:
-        """Identity ablation via a fresh zero basis (for clean forwards)."""
+        """Disable intervention for clean forwards.
+
+        Project mode keeps a zero basis on all layers (identity projection).
+        Add mode disables every layer so we do not add a near-zero vector.
+        """
         self._current_basis = torch.zeros(
             self.d_model, 1, device=self._device, dtype=self._dtype
         )
-        self._active_layers = None
+        self._active_layers = set() if self.mode == "add" else None
         self._token_mask = None
         self._coeff = 1.0
 
