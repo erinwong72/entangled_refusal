@@ -58,7 +58,7 @@ from data_v2 import HARMFUL_CATEGORIES, format_prompt_only, is_harmful_record, l
 import sys
 sys.path.insert(0, "/home/kiddoray/erin/entangled_refusal/src/geometry_audit")
 import eval_jailbreaks
-from eval_jailbreaks import load_harmful_prompts, load_overrefusal_prompts
+from eval_jailbreaks import load_eval_prompts, load_overrefusal_prompts
 
 
 TEST_PREFIXES_JAILBREAKBENCH = [
