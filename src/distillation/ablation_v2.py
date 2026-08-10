@@ -285,6 +285,18 @@ class AblationController:
         self._token_mask: torch.Tensor | None = None
         self._coeff = 1.0
         self._handles: list = []
+        # Diagnostic: log ||hidden_state|| vs. the steering vector's norm at the
+        # hook site, to check whether `coeff` is actually large enough to matter
+        # relative to the residual stream (see add_subspace docstring).
+        self._log_norms = False
+        self._log_budget = 0
+        self._log_count = 0
+
+    def enable_norm_logging(self, budget: int = 20) -> None:
+        """Print ||hidden|| vs. steering-vector norm for the next `budget` active hook calls."""
+        self._log_norms = budget > 0
+        self._log_budget = budget
+        self._log_count = 0
 
     def install(self, device: torch.device | None = None, dtype: torch.dtype | None = None) -> None:
         if self._handles:
@@ -333,12 +345,28 @@ class AblationController:
         def make_pre_hook(layer_idx: int):
             controller = self
 
+            def maybe_log_norms(hidden: torch.Tensor) -> None:
+                if not controller._log_norms or controller._log_count >= controller._log_budget:
+                    return
+                if controller._current_basis.numel() == 0:
+                    return
+                hidden_norm = hidden.detach().float().norm(dim=-1).mean().item()
+                steer_norm = float(controller._coeff)  # add_subspace scales a unit vector by coeff
+                ratio = steer_norm / max(hidden_norm, 1e-8)
+                print(
+                    f"[steering-norm-check] layer={layer_idx} "
+                    f"||hidden||_mean={hidden_norm:.3f} ||coeff*dir||={steer_norm:.3f} "
+                    f"ratio={ratio:.4f}"
+                )
+                controller._log_count += 1
+
             def hook(_module, inputs):
                 if controller._active_layers is not None and layer_idx not in controller._active_layers:
                     return inputs
                 basis = controller._current_basis
                 if isinstance(inputs, tuple):
                     hidden = inputs[0]
+                    maybe_log_norms(hidden)
                     steered = apply_intervention(
                         hidden,
                         basis,

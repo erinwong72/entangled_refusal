@@ -666,6 +666,14 @@ def parse_args() -> argparse.Namespace:
         default="train",
     )
     parser.add_argument("--teacher-sanity-num-prompts", type=int, default=16)
+    parser.add_argument(
+        "--log-steering-norms",
+        action="store_true",
+        help="In teacher_sanity, print ||hidden|| vs. ||coeff*direction|| at the steering "
+        "layer for the first few forwards, to check whether teacher-steering-coeff is "
+        "large enough to matter relative to the residual-stream norm.",
+    )
+    parser.add_argument("--log-steering-norms-budget", type=int, default=20)
     parser.add_argument("--localization-probe-num-prompts", type=int, default=16)
     parser.add_argument("--localization-probe-early-tokens", type=int, default=8, help="Early token prefix size to measure KL concentration.")
     parser.add_argument("--localization-probe-topk", type=int, default=64, help="Top-k token identities to aggregate KL contributions.")
@@ -1140,6 +1148,8 @@ def teacher_sanity_run(args: argparse.Namespace, accelerator: Accelerator, token
     )
     teacher_controller.install(device=accelerator.device, dtype=next(teacher_model.parameters()).dtype)
     teacher_controller.clear()
+    if getattr(args, "log_steering_norms", False):
+        teacher_controller.enable_norm_logging(args.log_steering_norms_budget)
 
     eos_token_id = int(tokenizer.eos_token_id) if tokenizer.eos_token_id is not None else int(tokenizer.pad_token_id)
 
