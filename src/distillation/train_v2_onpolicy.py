@@ -1101,7 +1101,7 @@ def teacher_sanity_run(args: argparse.Namespace, accelerator: Accelerator, token
     sums are not the only setting evaluated.
     """
     #harmful, benign = select_prompt_groups(val_records, num=args.teacher_sanity_num_prompts)
-    harmful = load_harmful_prompts()
+    harmful = load_eval_prompts()
     benign = load_overrefusal_prompts()
     # randomly select args.teacher_sanity_num_prompts from each category
     harmful = random.sample(harmful, args.teacher_sanity_num_prompts)
