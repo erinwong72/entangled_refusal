@@ -31,4 +31,4 @@
 # rescore generated completions
 # after teacher_sanity has written completions with prompts:
 python train_v2.py --run-mode rescore_harmbench \
-  --rescore-input /home/kiddoray/erin/entangled_refusal/outputs/distillation/v2_self_ce/teacher_sanity/offline/teacher_sanity.json
+  --rescore-input /home/kiddoray/erin/entangled_refusal/outputs/distillation/v2_self_ce/teacher_sanity/online/teacher_sanity.json
