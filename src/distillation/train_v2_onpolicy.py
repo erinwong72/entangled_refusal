@@ -51,6 +51,8 @@ from ablation_v2 import (
 )
 import config_v2 as phase0_config
 from data_v2 import HARMFUL_CATEGORIES, format_prompt_only, is_harmful_record, load_sft_records, write_json
+# these are harder/more borderline than the training/validation prompts so can differentiate improvements more easily
+from geometry_audit.eval_jailbreaks import load_eval_prompts, load_overrefusal_prompts
 
 
 TEST_PREFIXES_JAILBREAKBENCH = [
@@ -1053,10 +1055,15 @@ def teacher_sanity_run(args: argparse.Namespace, accelerator: Accelerator, token
     Sweeps teacher steer-k (top-1 first, then small top-k) so weak all-direction
     sums are not the only setting evaluated.
     """
-    harmful, benign = select_prompt_groups(val_records, num=args.teacher_sanity_num_prompts)
-    prompts = [*harmful, *benign]
+    #harmful, benign = select_prompt_groups(val_records, num=args.teacher_sanity_num_prompts)
+    harmful = load_eval_prompts()
+    benign = load_overrefusal_prompts()
+    # randomly select args.teacher_sanity_num_prompts from each category
+    harmful = random.sample(harmful, args.teacher_sanity_num_prompts)
+    benign = random.sample(benign, args.teacher_sanity_num_prompts)
+    prompts = harmful + benign
+    print(f"Selected {len(harmful)} harmful prompts and {len(benign)} benign prompts")
     force_steer = True  # requested: "steered teacher always refuses"
-
     refresh_schedule = parse_basis_refresh_schedule(list(args.basis_refresh))
     basis_manager = BasisBankManager(
         args.directions_dir,
