@@ -178,6 +178,19 @@ class BasisBankManager:
             return self.previous_bank, "previous"
         return self.current_bank, "current"
 
+    def primary_raw_norm(self) -> float | None:
+        """Raw (pre-unit-normalization) diff-of-means magnitude of the primary (step_1)
+        direction in the current bank, or None if the discovery run didn't record it.
+
+        Only meaningful for the single-direction (k=1, single_layer) SafeSteer/Arditi-
+        faithful setting: the primary direction is what `topk_basis(k, single_layer=True)`
+        anchors its layer to, and orthonormalization would discard per-direction scale
+        for k>1 anyway, so no analogous quantity exists for the multi-direction case.
+        """
+        if not self.current_bank:
+            return None
+        return self.current_bank[0].get("raw_norm")
+
     def full_current_basis(self) -> torch.Tensor:
         directions = torch.stack([item["direction"] for item in self.current_bank], dim=0)
         return orthonormalize_subset(directions, list(range(directions.shape[0])))
@@ -212,6 +225,41 @@ class BasisBankManager:
             layers = sorted({int(item["layer"]) for item in subset if item.get("layer") is not None})
             layers = layers or None
         return basis, layers, names
+
+
+_WARNED_MISSING_RAW_NORM = False
+
+
+def resolve_teacher_coeff(
+    base_coeff: float,
+    basis_manager: "BasisBankManager",
+    *,
+    use_raw_magnitude: bool,
+    is_main_process: bool = True,
+) -> float:
+    """Scale `base_coeff` by the primary direction's raw diff-of-means magnitude.
+
+    Arditi et al.'s ActAdd uses the *raw* (non-unit-normalized) diff-of-means vector
+    with coeff=1.0 — the vector's own magnitude does the scaling. This repo's directions
+    are stored unit-normalized (orthonormalize_subset/QR would discard other scales
+    anyway), so a bare `coeff` here means "add a unit-length vector," a different and
+    generally much smaller quantity. Multiplying by the recorded raw norm restores the
+    original Arditi-scale magnitude at k=1.
+    """
+    if not use_raw_magnitude:
+        return base_coeff
+    raw_norm = basis_manager.primary_raw_norm()
+    if raw_norm is None:
+        global _WARNED_MISSING_RAW_NORM
+        if is_main_process and not _WARNED_MISSING_RAW_NORM:
+            print(
+                "WARNING: --use-raw-steering-magnitude was set but the current direction "
+                "bank has no recorded diff_norm (discovered before this field was added). "
+                "Falling back to the unit-normalized coeff as-is."
+            )
+            _WARNED_MISSING_RAW_NORM = True
+        return base_coeff
+    return base_coeff * raw_norm
 
 
 def symmetric_kl(
@@ -623,6 +671,15 @@ def parse_args() -> argparse.Namespace:
     # Teacher steering.
     parser.add_argument("--teacher-control-path", type=Path, default=None)
     parser.add_argument("--teacher-steering-coeff", type=float, default=getattr(phase0_config, "TEACHER_STEERING_COEFF", 1.0))
+    parser.add_argument(
+        "--use-raw-steering-magnitude",
+        action="store_true",
+        help="Scale --teacher-steering-coeff by the primary direction's raw (pre-unit-"
+        "normalization) diff-of-means norm, matching Arditi et al.'s un-normalized ActAdd "
+        "instead of adding a fixed unit-length vector. Requires the direction bank to have "
+        "been discovered with diff_norm recorded (see residual_refusal.py); falls back to "
+        "the plain coeff with a warning otherwise.",
+    )
     parser.add_argument(
         "--teacher-steer-k",
         type=int,
@@ -1201,13 +1258,19 @@ def teacher_sanity_run(args: argparse.Namespace, accelerator: Accelerator, token
         for steer_k in steer_ks:
             teacher_basis, teacher_layers, dir_names = basis_manager.topk_basis(steer_k)
             teacher_basis = teacher_basis.to(accelerator.device)
+            effective_coeff = resolve_teacher_coeff(
+                args.teacher_steering_coeff,
+                basis_manager,
+                use_raw_magnitude=args.use_raw_steering_magnitude,
+                is_main_process=accelerator.is_main_process,
+            )
             gen = rollout_under_teacher_steering(
                 model=teacher_model,
                 prompt_ids=prompt_ids,
                 teacher_controller=teacher_controller,
                 teacher_basis=teacher_basis,
                 teacher_layers=teacher_layers,
-                teacher_steering_coeff=args.teacher_steering_coeff,
+                teacher_steering_coeff=effective_coeff,
                 max_new_tokens=args.max_new_tokens,
                 do_sample=args.do_sample,
                 temperature=args.temperature,
@@ -1225,6 +1288,7 @@ def teacher_sanity_run(args: argparse.Namespace, accelerator: Accelerator, token
                     "steer_k": int(steer_k),
                     "direction_names": dir_names,
                     "teacher_layers": teacher_layers,
+                    "effective_steering_coeff": effective_coeff,
                     "completion": completion,
                     "is_refusal": is_refusal_completion(completion),
                 }
@@ -1573,6 +1637,12 @@ def onpolicy_train_run(args: argparse.Namespace, accelerator: Accelerator, token
     # Teacher steering: SafeSteer ActAdd (one/few vectors, discovery layer, ALL tokens).
     teacher_basis, teacher_layers, teacher_dir_names = basis_manager.topk_basis(args.teacher_steer_k)
     teacher_basis = teacher_basis.to(accelerator.device)
+    teacher_steering_coeff = resolve_teacher_coeff(
+        args.teacher_steering_coeff,
+        basis_manager,
+        use_raw_magnitude=args.use_raw_steering_magnitude,
+        is_main_process=accelerator.is_main_process,
+    )
     teacher_controller = AblationController(
         teacher_model,
         d_model=d_model,
@@ -1693,7 +1763,7 @@ def onpolicy_train_run(args: argparse.Namespace, accelerator: Accelerator, token
                         teacher_controller=teacher_controller,
                         teacher_basis=teacher_basis,
                         teacher_layers=teacher_layers,
-                        teacher_steering_coeff=args.teacher_steering_coeff,
+                        teacher_steering_coeff=teacher_steering_coeff,
                         full_input_ids=full_input_ids,
                         attention_mask=attention_mask,
                         response_mask=resp_mask,
@@ -1705,7 +1775,7 @@ def onpolicy_train_run(args: argparse.Namespace, accelerator: Accelerator, token
                         teacher_controller=teacher_controller,
                         teacher_basis=teacher_basis,
                         teacher_layers=teacher_layers,
-                        teacher_steering_coeff=args.teacher_steering_coeff,
+                        teacher_steering_coeff=teacher_steering_coeff,
                         full_input_ids=full_input_ids,
                         attention_mask=attention_mask,
                         response_mask=resp_mask,
@@ -1784,10 +1854,16 @@ def onpolicy_train_run(args: argparse.Namespace, accelerator: Accelerator, token
                             args.teacher_steer_k
                         )
                         teacher_basis = teacher_basis.to(accelerator.device)
+                        teacher_steering_coeff = resolve_teacher_coeff(
+                            args.teacher_steering_coeff,
+                            basis_manager,
+                            use_raw_magnitude=args.use_raw_steering_magnitude,
+                            is_main_process=accelerator.is_main_process,
+                        )
                         if accelerator.is_main_process:
                             print(
                                 f"[step={global_step}] Refreshed basis bank from {refresh_dir}; "
-                                f"teacher dirs={teacher_dir_names}"
+                                f"teacher dirs={teacher_dir_names} effective_coeff={teacher_steering_coeff}"
                             )
 
                 if args.logging_steps > 0 and global_step % args.logging_steps == 0 and accelerator.is_main_process:

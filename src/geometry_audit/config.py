@@ -43,6 +43,11 @@ TOP_K_CANDIDATES = 3 # was 5, but too slow to run
 RESIDUAL_MAX_STEPS = 20
 RESIDUAL_SCORE_THRESHOLD = 0.05
 RESIDUAL_STABILITY_THRESHOLD = 0.55
+# How much the span-novelty penalty affects offline-mode candidate ranking, in [0, 1].
+# 1.0 = full penalty (composite_score * span_novelty, as-is). 0.0 = novelty ignored
+# entirely (ranking driven only by composite_score and steering_potency). Values in
+# between soften the penalty: effective_novelty = 1 - NOVELTY_WEIGHT * (1 - span_novelty).
+NOVELTY_WEIGHT = 1.0
 
 # How jailbreak ASR removes refusal — independent of discovery_mode:
 # "activation_local": activation hooks at each direction's discovery site

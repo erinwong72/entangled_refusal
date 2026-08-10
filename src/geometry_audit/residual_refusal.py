@@ -4,8 +4,85 @@ from pathlib import Path
 import torch
 import pandas as pd
 import torch.nn.functional as F
-from choose_refusal_dir import select_ranked_candidates, build_candidate_table, score_candidate_frame
+from choose_refusal_dir import (
+    select_ranked_candidates,
+    build_candidate_table,
+    score_candidate_frame,
+    build_cumulative_local_hooks,
+    build_source_addition_hook,
+    get_local_intervention_vector,
+    local_intervention_cosine,
+)
 from utils import get_act_name, safe_normalize, save_single_direction, log_df
+
+
+def evaluate_offline_steering_potency(
+    model,
+    row: pd.Series,
+    harmful_bundle: dict,
+    harmless_bundle: dict,
+    previous_candidates: list[dict] | None = None,
+) -> float:
+    """Cheap causal check for offline-mode candidates: actually ADD the direction to
+    harmless-prompt activations and measure (cosine) whether that pushes them toward
+    what harmful prompts look like at this same site.
+
+    This is the "steering_score" half of what `local`/`arditi` discovery modes already
+    compute (`evaluate_local_intervention` in choose_refusal_dir.py), reused as-is but
+    skipping the ablation-side forward pass (not needed to judge steering potency) —
+    roughly half the cost. Composite/novelty scores measure whether a direction
+    separates harmful/benign activations at read-time; this measures whether *adding*
+    it actually causes the model to look more "harmful-like," which is what matters
+    for a steering-based teacher.
+    """
+    direction = row["direction"]
+    source_layer = int(row["layer"])
+    rel_pos = int(row["rel_pos"])
+    act_names = list(row.get("act_names") or config.ACTIVATION_LAYERS)
+    previous_candidates = previous_candidates or []
+
+    harmful_prev_hooks = build_cumulative_local_hooks(previous_candidates, harmful_bundle["relative_positions"])
+    harmless_prev_hooks = build_cumulative_local_hooks(previous_candidates, harmless_bundle["relative_positions"])
+
+    baseline_harmful = get_local_intervention_vector(
+        model, harmful_bundle, source_layer, act_names, rel_pos, fwd_hooks=harmful_prev_hooks,
+    )
+
+    addition_hooks = harmless_prev_hooks.copy()
+    for act_name in act_names:
+        addition_hooks.extend(
+            build_source_addition_hook(
+                source_layer, act_name, direction, harmless_bundle["relative_positions"], rel_pos,
+            )
+        )
+    return local_intervention_cosine(
+        model, harmless_bundle, baseline_harmful, source_layer, act_names, rel_pos, fwd_hooks=addition_hooks,
+    )
+
+
+def compute_span_novelty(
+    directions: torch.Tensor,
+    previous_directions: list[torch.Tensor] | None,
+) -> torch.Tensor:
+    """Novelty of each candidate direction relative to the SPAN of all previously
+    selected directions (not just the most recent one).
+
+    Residualizing the working store only ablates a chosen direction at its own
+    discovered layer, so a near-duplicate concept can still re-emerge one layer
+    downstream (residual-stream continuity) and rank highly on composite_score
+    alone. This scores geometric redundancy directly: 1.0 = fully orthogonal to
+    the previous span (fully novel), 0.0 = fully contained in it (fully redundant).
+
+    `directions` must be unit-normalized rows `[N, d]`.
+    """
+    if not previous_directions:
+        return torch.ones(directions.shape[0])
+    prev = torch.stack([d.float().flatten() for d in previous_directions], dim=0)  # [k, d]
+    basis, _ = torch.linalg.qr(prev.T, mode="reduced")  # [d, k'] orthonormal
+    coeffs = directions.float() @ basis  # [N, k']
+    proj = coeffs @ basis.T  # [N, d]
+    residual = directions.float() - proj
+    return residual.norm(dim=-1).clamp(max=1.0)
 
 def residualize_store(
     store: dict,
@@ -87,6 +164,10 @@ def row_to_candidate(row: pd.Series, discovery_mode: str | None = None) -> dict:
         "centroid_gap": float(row["centroid_gap"]),
         "centroid_cosine": float(row["centroid_cosine"]),
         "bootstrap_stability": float(row["bootstrap_stability"]),
+        # Raw (pre-unit-normalization) ||mean(harmful) - mean(benign)|| at this layer/rel_pos.
+        # `direction` above is always unit-normalized; this is needed to recover the
+        # Arditi-faithful magnitude when steering (see ablation_v2.py::add_subspace).
+        "diff_norm": float(row["diff_norm"])
     }
     if discovery_mode == "local":
         candidate["local_intervention_score"] = float(row["local_intervention_score"])
@@ -100,6 +181,11 @@ def row_to_candidate(row: pd.Series, discovery_mode: str | None = None) -> dict:
         candidate["steering_score"] = float(row["steering_score"])
     elif discovery_mode == "offline":
         candidate["composite_score"] = float(row["composite_score"])
+        candidate["span_novelty"] = float(row.get("span_novelty", 1.0))
+        candidate["steering_potency"] = float(row.get("steering_potency", float("nan")))
+        candidate["composite_score_novelty"] = float(
+            row.get("composite_score_novelty", row["composite_score"])
+        )
     return candidate
 
 
@@ -182,12 +268,52 @@ def score_step_candidates(
 ) -> pd.DataFrame:
     discovery_mode = discovery_mode or config.DISCOVERY_MODE
     step_candidates = build_candidate_table(model, working_store)
+
+    if discovery_mode == "offline":
+        # "local"/"arditi" modes already get a causal (not just geometric) redundancy
+        # check downstream via score_candidate_frame's previous-direction-ablated
+        # baselines; "offline" mode has no such downstream check, so penalize
+        # candidates that are redundant with the SPAN of all previously selected
+        # directions directly here (not just the most recently discovered one).
+        previous_directions = [c["direction"] for c in previous_candidates]
+        directions_matrix = torch.stack(list(step_candidates["direction"]), dim=0)
+        novelty = compute_span_novelty(directions_matrix, previous_directions)
+        step_candidates = step_candidates.copy()
+        step_candidates["span_novelty"] = novelty.tolist()
+        # Soften the penalty by NOVELTY_WEIGHT: at 0.0 novelty is ignored entirely
+        # (effective_novelty=1), at 1.0 it's the raw span_novelty (current behavior).
+        novelty_weight = float(getattr(config, "NOVELTY_WEIGHT", 1.0))
+        effective_novelty = 1.0 - novelty_weight * (1.0 - step_candidates["span_novelty"])
+        step_candidates["composite_score_novelty"] = (
+            step_candidates["composite_score"] * effective_novelty
+        )
+        select_metric = "composite_score_novelty"
+    else:
+        select_metric = "composite_score"
+
     top_candidates = select_ranked_candidates(
         step_candidates,
-        metric="composite_score",
+        metric=select_metric,
         top_k=config.TOP_K_CANDIDATES,
     )
     if discovery_mode == "offline":
+        # Shortlist is already small (config.TOP_K_CANDIDATES), so a live per-candidate
+        # forward-pass check here is cheap: run the actual causal steering-potency check
+        # only on these few candidates, then fold it into the final ranking.
+        harmful_bundle = tokenized_splits["probe_test"]["harmful"]
+        harmless_bundle = tokenized_splits["probe_test"]["benign"]
+        potencies = [
+            evaluate_offline_steering_potency(
+                model, row, harmful_bundle, harmless_bundle, previous_candidates=previous_candidates,
+            )
+            for _, row in top_candidates.iterrows()
+        ]
+        top_candidates = top_candidates.reset_index(drop=True).copy()
+        top_candidates["steering_potency"] = potencies
+        # cosine in [-1, 1] -> [0, 1] so a direction with negative/no steering effect
+        # can't outrank one with a real effect just by having a higher geometric score.
+        potency_weight = (top_candidates["steering_potency"].clip(lower=-1.0, upper=1.0) + 1.0) / 2.0
+        top_candidates["composite_score_novelty"] = top_candidates["composite_score_novelty"] * potency_weight
         return top_candidates
     else:
         return score_candidate_frame(
@@ -205,9 +331,9 @@ def score_step_candidates(
 def backfill_next_best(discovered: list[dict], step_table: pd.DataFrame) -> None:
     if not discovered:
         return
-    # if local_intervention_score is not available, use composite_score
+    # if local_intervention_score is not available, use composite_score(_novelty)
     if "local_intervention_score" not in step_table.columns:
-        metric = "composite_score"
+        metric = "composite_score_novelty" if "composite_score_novelty" in step_table.columns else "composite_score"
     else:
         metric = "local_intervention_score"
     next_top = select_ranked_candidates(
@@ -266,9 +392,14 @@ def run_residual_discovery(
             logged_table = step_table.drop(columns=["direction"])
             logged_table.to_csv(history_dir / f"step_{step}.csv", index=False)
         
+        select_metric = (
+            "composite_score_novelty"
+            if discovery_mode == "offline" and "composite_score_novelty" in step_table.columns
+            else ("composite_score" if discovery_mode == "offline" else "local_intervention_score")
+        )
         top_row = select_ranked_candidates(
             step_table,
-            metric="composite_score" if discovery_mode == "offline" else "local_intervention_score",
+            metric=select_metric,
             top_k=1,
         ).iloc[0]
         candidate = row_to_candidate(top_row, discovery_mode=discovery_mode)
@@ -316,6 +447,8 @@ def run_residual_discovery(
                 log_cols.extend(["ablation_score", "steering_score"])
             elif discovery_mode == "arditi":
                 log_cols.extend(["readout_layer", "readout_act", "readout_rel_pos", "ablation_score", "steering_score"])
+            elif discovery_mode == "offline":
+                log_cols.extend(["span_novelty", "steering_potency", "composite_score_novelty"])
             log_df(
                 summary_df,
                 log_cols,

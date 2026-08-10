@@ -82,9 +82,10 @@ def load_direction_bank(
         payload = torch.load(path, map_location="cpu", weights_only=False)
         vec = payload["direction"] if isinstance(payload, dict) else payload
         vec = torch.as_tensor(vec).float().flatten()
-        if max_directions > 1:
-            # only normalize if there are multiple directions
-            vec = vec / vec.norm().clamp_min(1e-8)
+        # `direction` is always unit-normalized here: orthonormalize_subset (QR) would
+        # discard any other scale anyway (Q's columns are unit-norm by construction).
+        # The raw Arditi-scale magnitude is tracked separately via `raw_norm` below.
+        vec = vec / vec.norm().clamp_min(1e-8)
         row = summary_rows.get(path.name, {})
         bank.append(
             {
@@ -93,6 +94,10 @@ def load_direction_bank(
                 "direction": vec,
                 "layer": int(row["layer"]) if row.get("layer") not in (None, "") else None,
                 "rel_pos": int(row["rel_pos"]) if row.get("rel_pos") not in (None, "") else None,
+                # Raw (pre-unit-normalization) ||mean(harmful) - mean(benign)|| at discovery
+                # time, if the discovery run recorded it (see residual_refusal.py::row_to_candidate).
+                # None for directions discovered before this field was added.
+                "raw_norm": float(row["diff_norm"]) if row.get("diff_norm") not in (None, "") else None,
             }
         )
     return bank

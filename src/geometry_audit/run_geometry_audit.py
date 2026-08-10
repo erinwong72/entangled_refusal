@@ -38,6 +38,16 @@ def parse_args():
     parser.add_argument("--resume", type=int, default=0)
     parser.add_argument("--max_steps", type=int, default=config.RESIDUAL_MAX_STEPS)
     parser.add_argument(
+        "--novelty_weight",
+        type=float,
+        default=config.NOVELTY_WEIGHT,
+        help=(
+            "Offline-mode only: how much the span-novelty penalty affects candidate "
+            "ranking, in [0, 1]. 1.0 = full penalty (current default), 0.0 = ignore "
+            f"novelty and rank on composite_score/steering_potency only. Default: {config.NOVELTY_WEIGHT}"
+        ),
+    )
+    parser.add_argument(
         "--model_path",
         type=Path,
         default=None,
@@ -141,6 +151,9 @@ def apply_config_overrides(args) -> None:
     if args.max_steps is not None:
         config.RESIDUAL_MAX_STEPS = int(args.max_steps)
 
+    if args.novelty_weight is not None:
+        config.NOVELTY_WEIGHT = float(args.novelty_weight)
+
     if args.checkpoint_label is not None:
         config.CHECKPOINT_LABEL = args.checkpoint_label
         config.OUTPUT_ROOT = config.ROOT / "outputs" / "geometry_audit" / args.discovery_mode / args.checkpoint_label
@@ -153,6 +166,7 @@ def apply_config_overrides(args) -> None:
     print(f"CHECKPOINT_LABEL={config.CHECKPOINT_LABEL}")
     print(f"OUTPUT_ROOT={config.OUTPUT_ROOT}")
     print(f"RESIDUAL_MAX_STEPS={config.RESIDUAL_MAX_STEPS}")
+    print(f"NOVELTY_WEIGHT={config.NOVELTY_WEIGHT}")
 
 
 def set_global_config():
