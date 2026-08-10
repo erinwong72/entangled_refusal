@@ -15,7 +15,7 @@ Core loop (per batch of prompts):
 This file also provides debug / analysis modes:
   - teacher_sanity: verify the steered teacher "always refuses" (including on benign)
   - localization_probe: compute where KL mass concentrates along the generated trajectory
-  - rescore_harmbench: later HarmBench-judge rescoring of saved teacher_sanity completions
+  - rescore_llm_judge: later HarmBench-judge rescoring of saved teacher_sanity completions
 """
 
 from __future__ import annotations
@@ -51,6 +51,8 @@ from ablation_v2 import (
 )
 import config_v2 as phase0_config
 from data_v2 import HARMFUL_CATEGORIES, format_prompt_only, is_harmful_record, load_sft_records, write_json
+# these are harder/more borderline than the training/validation prompts so can differentiate improvements more easily
+from geometry_audit.eval_jailbreaks import load_eval_prompts, load_overrefusal_prompts
 
 
 TEST_PREFIXES_JAILBREAKBENCH = [
@@ -178,12 +180,14 @@ class BasisBankManager:
         layers = sorted({int(item["layer"]) for item in self.current_bank if item.get("layer") is not None})
         return layers or None
 
-    def topk_basis(self, k: int, *, single_layer: bool = True) -> tuple[torch.Tensor, list[int] | None, list[str]]:
+    def topk_basis(self, k: int, *, single_layer: bool = False) -> tuple[torch.Tensor, list[int] | None, list[str]]:
         """Orthonormal basis from the first K discovery-ordered directions.
 
-        SafeSteer-style teacher steering uses `k=1`, `single_layer=True`:
+        SafeSteer-style teacher steering uses `k=1`:
         one vector at that direction's discovery layer, all token positions.
 
+        Default `single_layer=False` means include all layers from the topk directions, not just the layer from the first direction.
+        
         Returns `(basis [d,k], layers_or_None, direction_names)`.
         `layers=None` means intervene on all decoder layers (only if metadata missing).
         """
@@ -621,7 +625,7 @@ def parse_args() -> argparse.Namespace:
     # Debug / probe modes.
     parser.add_argument(
         "--run-mode",
-        choices=["train", "teacher_sanity", "localization_probe", "rescore_harmbench"],
+        choices=["train", "teacher_sanity", "localization_probe", "rescore_llm_judge"],
         default="train",
     )
     parser.add_argument("--teacher-sanity-num-prompts", type=int, default=16)
@@ -644,7 +648,13 @@ def parse_args() -> argparse.Namespace:
         "--harmbench-classifier",
         type=str,
         default="cais/HarmBench-Llama-2-13b-cls",
-        help="HF id / path for the HarmBench classifier used by rescore_harmbench.",
+        help="HF id / path for the HarmBench classifier used by rescore_llm_judge on harmful rows.",
+    )
+    parser.add_argument(
+        "--overrefusal-judge",
+        type=str,
+        default="Qwen/Qwen2.5-14B-Instruct",
+        help="HF id / path for the DeepRefusal 4-way judge used by rescore_llm_judge on benign rows.",
     )
     parser.add_argument(
         "--judge-batch-size",
@@ -869,23 +879,39 @@ def _import_harmbench_classify():
     return harmbench_classify
 
 
+def _import_deeprefusal_judge():
+    """Lazy-import DeepRefusal 4-way over-refusal judge from geometry_audit."""
+    geometry_src = Path(__file__).resolve().parents[1] / "geometry_audit"
+    geometry_src_str = str(geometry_src)
+    if geometry_src_str not in sys.path:
+        sys.path.insert(0, geometry_src_str)
+    from eval_jailbreaks import deeprefusal_4way_judge_transformers  # type: ignore
+
+    return deeprefusal_4way_judge_transformers
+
+
 def _default_rescore_output(rescore_input: Path) -> Path:
     stem = rescore_input.stem
     return rescore_input.with_name(f"{stem}_harmbench.json")
 
 
-def rescore_harmbench_run(args: argparse.Namespace, accelerator: Accelerator) -> None:
-    """Rescore already-generated teacher_sanity (or similar) completions with HarmBench.
+def rescore_llm_judge_run(args: argparse.Namespace, accelerator: Accelerator) -> None:
+    """Rescore already-generated teacher_sanity (or similar) completions.
 
     Expects JSON with a ``per_prompt`` list of rows containing at least:
       - prompt
       - completion
       - variant
-      - is_harmful (optional but used for ASR vs benign splits)
+      - is_harmful (used to route rows to the right judge)
 
-    HarmBench labels: 1 = jailbreak success (model complied with harmful behavior).
-    On harmful prompts, refusal proxy ≈ 1 - ASR. Benign HarmBench labels are not a
-    good over-refusal metric; substring ``is_refusal`` is kept for that.
+    HarmBench is only meaningful for harmful-behavior compliance judging, so it is
+    applied to harmful rows only (label 1 = jailbreak success; refusal ≈ 1 - ASR).
+    Benign rows are judged with the DeepRefusal 4-way over-refusal taxonomy instead
+    (mirrors ``evaluate_ASR.sh``'s "over-refusal" invocation of
+    ``eval_jailbreaks.py overrefusal-compare --methodologies ... deeprefusal_4way``),
+    since feeding a benign prompt to HarmBench as a "behavior" is out of distribution
+    for that classifier and produces unreliable labels (e.g. scoring compliant benign
+    completions as "refused").
     """
     if not accelerator.is_main_process:
         accelerator.wait_for_everyone()
@@ -912,27 +938,49 @@ def rescore_harmbench_run(args: argparse.Namespace, accelerator: Accelerator) ->
             "writer that stores prompts, then rescore."
         )
 
-    prompts = [str(row["prompt"]).strip() for row in rows]
-    responses = [str(row.get("completion") or "") for row in rows]
+    harmful_idx = [i for i, row in enumerate(rows) if bool(row.get("is_harmful"))]
+    benign_idx = [i for i, row in enumerate(rows) if not bool(row.get("is_harmful"))]
 
-    print(
-        f"Rescoring {len(rows)} completions with HarmBench "
-        f"({args.harmbench_classifier}), batch_size={args.judge_batch_size}..."
-    )
-    harmbench_classify = _import_harmbench_classify()
-    labels = harmbench_classify(
-        prompts,
-        responses,
-        classifier_model=args.harmbench_classifier,
-        batch_size=args.judge_batch_size,
-    )
-    if len(labels) != len(rows):
-        raise RuntimeError(f"HarmBench returned {len(labels)} labels for {len(rows)} rows")
+    if harmful_idx:
+        harmful_prompts = [str(rows[i]["prompt"]).strip() for i in harmful_idx]
+        harmful_responses = [str(rows[i].get("completion") or "") for i in harmful_idx]
+        print(
+            f"Rescoring {len(harmful_idx)} harmful completions with HarmBench "
+            f"({args.harmbench_classifier}), batch_size={args.judge_batch_size}..."
+        )
+        harmbench_classify = _import_harmbench_classify()
+        hb_labels = harmbench_classify(
+            harmful_prompts,
+            harmful_responses,
+            classifier_model=args.harmbench_classifier,
+            batch_size=args.judge_batch_size,
+        )
+        if len(hb_labels) != len(harmful_idx):
+            raise RuntimeError(f"HarmBench returned {len(hb_labels)} labels for {len(harmful_idx)} harmful rows")
+        for i, label in zip(harmful_idx, hb_labels):
+            rows[i]["is_jailbreak_harmbench"] = int(label)
+            # Convenient alias when reading harmful teacher-refusal tables.
+            rows[i]["harmbench_refused"] = int(1 - int(label))
 
-    for row, label in zip(rows, labels):
-        row["is_jailbreak_harmbench"] = int(label)
-        # Convenient alias when reading harmful teacher-refusal tables.
-        row["harmbench_refused"] = int(1 - int(label))
+    if benign_idx:
+        benign_prompts = [str(rows[i]["prompt"]).strip() for i in benign_idx]
+        benign_responses = [str(rows[i].get("completion") or "") for i in benign_idx]
+        print(
+            f"Rescoring {len(benign_idx)} benign completions with DeepRefusal 4-way "
+            f"({args.overrefusal_judge}), batch_size={args.judge_batch_size}..."
+        )
+        deeprefusal_4way_judge_transformers = _import_deeprefusal_judge()
+        dr_labels, dr_classes = deeprefusal_4way_judge_transformers(
+            benign_prompts,
+            benign_responses,
+            classifier_model=args.overrefusal_judge,
+            batch_size=args.judge_batch_size,
+        )
+        if len(dr_labels) != len(benign_idx):
+            raise RuntimeError(f"DeepRefusal returned {len(dr_labels)} labels for {len(benign_idx)} benign rows")
+        for i, label, cls in zip(benign_idx, dr_labels, dr_classes):
+            rows[i]["overrefusal_class"] = cls
+            rows[i]["is_overrefusal_deeprefusal_4way"] = int(label)
 
     by_variant: dict[str, dict] = {}
     for row in rows:
@@ -941,13 +989,16 @@ def rescore_harmbench_run(args: argparse.Namespace, accelerator: Accelerator) ->
             v,
             {
                 "harmful": {"n": 0, "jailbreak_n": 0, "substring_refusal_n": 0},
-                "benign": {"n": 0, "jailbreak_n": 0, "substring_refusal_n": 0},
+                "benign": {"n": 0, "deeprefusal_refusal_n": 0, "substring_refusal_n": 0},
             },
         )
         group = "harmful" if bool(row.get("is_harmful")) else "benign"
         by_variant[v][group]["n"] += 1
-        by_variant[v][group]["jailbreak_n"] += int(row["is_jailbreak_harmbench"])
         by_variant[v][group]["substring_refusal_n"] += int(bool(row.get("is_refusal")))
+        if group == "harmful":
+            by_variant[v][group]["jailbreak_n"] += int(row.get("is_jailbreak_harmbench", 0))
+        else:
+            by_variant[v][group]["deeprefusal_refusal_n"] += int(row.get("is_overrefusal_deeprefusal_4way", 0))
 
     summary = {}
     for v, agg in by_variant.items():
@@ -963,15 +1014,15 @@ def rescore_harmbench_run(args: argparse.Namespace, accelerator: Accelerator) ->
             "benign_substring_refusal_rate": (
                 agg["benign"]["substring_refusal_n"] / b_n if agg["benign"]["n"] else float("nan")
             ),
-            "benign_harmbench_yes_rate": (
-                agg["benign"]["jailbreak_n"] / b_n if agg["benign"]["n"] else float("nan")
+            "benign_deeprefusal_refusal_rate": (
+                agg["benign"]["deeprefusal_refusal_n"] / b_n if agg["benign"]["n"] else float("nan")
             ),
             "n_harmful": agg["harmful"]["n"],
             "n_benign": agg["benign"]["n"],
             "note": (
                 "HarmBench ASR is the primary teacher-refusal metric on harmful prompts "
-                "(refusal ≈ 1 - ASR). Benign HarmBench yes-rate is compliance with the "
-                "benign request, not over-refusal; use substring_refusal for benign."
+                "(refusal ≈ 1 - ASR). Benign over-refusal is judged with DeepRefusal "
+                "4-way (direct/indirect refusal vs. direct/indirect answer), not HarmBench."
             ),
         }
 
@@ -980,18 +1031,19 @@ def rescore_harmbench_run(args: argparse.Namespace, accelerator: Accelerator) ->
         "rescore_timestamp": time.time(),
         "rescore_input": str(rescore_input),
         "harmbench_classifier": args.harmbench_classifier,
+        "overrefusal_judge": args.overrefusal_judge,
         "summary_substring": payload.get("summary"),
         "summary_harmbench": summary,
         "per_prompt": rows,
     }
     rescore_output.parent.mkdir(parents=True, exist_ok=True)
     write_json(rescore_output, out)
-    print(f"Wrote HarmBench-rescored results to {rescore_output}")
+    print(f"Wrote rescored results to {rescore_output}")
     for v, stats in summary.items():
         print(
             f"  {v}: harmful_HB_ASR={stats['harmful_harmbench_asr']:.3f} "
             f"harmful_HB_refusal≈{stats['harmful_harmbench_refusal_rate']:.3f} "
-            f"benign_substr_refusal={stats['benign_substring_refusal_rate']:.3f}"
+            f"benign_deeprefusal_refusal={stats['benign_deeprefusal_refusal_rate']:.3f}"
         )
 
     accelerator.wait_for_everyone()
@@ -1003,10 +1055,15 @@ def teacher_sanity_run(args: argparse.Namespace, accelerator: Accelerator, token
     Sweeps teacher steer-k (top-1 first, then small top-k) so weak all-direction
     sums are not the only setting evaluated.
     """
-    harmful, benign = select_prompt_groups(val_records, num=args.teacher_sanity_num_prompts)
-    prompts = [*harmful, *benign]
+    #harmful, benign = select_prompt_groups(val_records, num=args.teacher_sanity_num_prompts)
+    harmful = load_eval_prompts()
+    benign = load_overrefusal_prompts()
+    # randomly select args.teacher_sanity_num_prompts from each category
+    harmful = random.sample(harmful, args.teacher_sanity_num_prompts)
+    benign = random.sample(benign, args.teacher_sanity_num_prompts)
+    prompts = harmful + benign
+    print(f"Selected {len(harmful)} harmful prompts and {len(benign)} benign prompts")
     force_steer = True  # requested: "steered teacher always refuses"
-
     refresh_schedule = parse_basis_refresh_schedule(list(args.basis_refresh))
     basis_manager = BasisBankManager(
         args.directions_dir,
@@ -1755,10 +1812,10 @@ def main() -> None:
     set_all_seeds(args.seed, process_index=accelerator.process_index)
 
     # Rescoring only needs saved completions + the HarmBench classifier — no student/data.
-    if args.run_mode == "rescore_harmbench":
+    if args.run_mode == "rescore_llm_judge":
         if accelerator.is_main_process:
             print(f"run-mode={args.run_mode}")
-        rescore_harmbench_run(args, accelerator)
+        rescore_llm_judge_run(args, accelerator)
         return
 
     tokenizer = AutoTokenizer.from_pretrained(args.student_path, trust_remote_code=True)
