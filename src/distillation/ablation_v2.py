@@ -82,7 +82,9 @@ def load_direction_bank(
         payload = torch.load(path, map_location="cpu", weights_only=False)
         vec = payload["direction"] if isinstance(payload, dict) else payload
         vec = torch.as_tensor(vec).float().flatten()
-        vec = vec / vec.norm().clamp_min(1e-8)
+        if max_directions > 1:
+            # only normalize if there are multiple directions
+            vec = vec / vec.norm().clamp_min(1e-8)
         row = summary_rows.get(path.name, {})
         bank.append(
             {
