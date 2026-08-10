@@ -57,6 +57,9 @@ PREVIOUS_BASIS_PROB = 0.10
 BASIS_REFRESH = []  # ["1000:/path/to/post_sft_checkpoint_1/residual_directions", ...]
 TEACHER_PATH = None
 BENIGN_LOSS_WEIGHT = 1.0
+# Crude exp(-decay*t) per-token weighting on main_loss, t = response-relative position.
+# 0.0 = uniform (pre-existing behavior). Placeholder for DPSW-style adaptive weighting.
+EARLY_TOKEN_DECAY = 0.02
 # Teacher ActAdd (SafeSteer-style): one vector at its discovery layer, all tokens.
 TEACHER_STEERING_COEFF = 1.0
 TEACHER_STEER_K = 1

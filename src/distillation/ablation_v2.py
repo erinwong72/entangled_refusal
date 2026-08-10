@@ -481,6 +481,61 @@ def kl_div_logits_topk(
     return masked.mean()
 
 
+def response_position_index(token_mask: torch.Tensor) -> torch.Tensor:
+    """0-indexed rank of each masked position within its sequence's response run `[B, T]`."""
+    return token_mask.cumsum(dim=-1) - 1
+
+
+def exp_decay_weights(token_mask: torch.Tensor, decay: float) -> torch.Tensor:
+    """Per-token weight `exp(-decay * t)` (t = response-relative position), mean-1
+    normalized over each sequence's valid response positions, detached."""
+    pos = response_position_index(token_mask).clamp(min=0).float()
+    raw = torch.exp(-decay * pos)
+    mask_f = token_mask.to(raw.dtype)
+    masked_raw = raw * mask_f
+    denom = masked_raw.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+    count = mask_f.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+    weights = masked_raw * (count / denom)
+    return weights.detach()
+
+
+def kl_div_logits_weighted(
+    log_student: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    token_mask: torch.Tensor,
+    weights: torch.Tensor,
+) -> torch.Tensor:
+    """Weighted mean KL(student || teacher) over masked positions (full vocab)."""
+    q = F.softmax(teacher_logits.float(), dim=-1)
+    token_kl = F.kl_div(log_student, q, reduction="none").sum(dim=-1)  # [B, T]
+    weighted = token_kl * weights
+    masked = weighted[token_mask]
+    if masked.numel() == 0:
+        return token_kl.sum() * 0.0
+    return masked.mean()
+
+
+def kl_div_logits_topk_weighted(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    token_mask: torch.Tensor,
+    topk: int,
+    weights: torch.Tensor,
+) -> torch.Tensor:
+    """Weighted mean KL on teacher top-k support (much cheaper than full vocab)."""
+    topk = min(topk, teacher_logits.shape[-1])
+    t_top, t_idx = torch.topk(teacher_logits.float(), k=topk, dim=-1)
+    s_top = torch.gather(student_logits.float(), dim=-1, index=t_idx)
+    log_p = F.log_softmax(s_top, dim=-1)
+    q = F.softmax(t_top, dim=-1)
+    token_kl = F.kl_div(log_p, q, reduction="none").sum(dim=-1)
+    weighted = token_kl * weights
+    masked = weighted[token_mask]
+    if masked.numel() == 0:
+        return token_kl.sum() * 0.0
+    return masked.mean()
+
+
 def consistency_kl_loss(
     logits_clean: torch.Tensor,
     logits_m1: torch.Tensor,

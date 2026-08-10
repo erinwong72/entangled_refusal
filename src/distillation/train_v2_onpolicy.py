@@ -41,9 +41,12 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, get_linear_schedul
 
 from ablation_v2 import (
     AblationController,
+    exp_decay_weights,
     get_decoder_layers,
     kl_div_logits,
     kl_div_logits_topk,
+    kl_div_logits_topk_weighted,
+    kl_div_logits_weighted,
     load_direction_bank,
     orthonormalize_subset,
     response_token_mask,
@@ -52,7 +55,10 @@ from ablation_v2 import (
 import config_v2 as phase0_config
 from data_v2 import HARMFUL_CATEGORIES, format_prompt_only, is_harmful_record, load_sft_records, write_json
 # these are harder/more borderline than the training/validation prompts so can differentiate improvements more easily
-from geometry_audit.eval_jailbreaks import load_eval_prompts, load_overrefusal_prompts
+import sys
+sys.path.insert(0, "/home/kiddoray/erin/entangled_refusal/src/geometry_audit")
+import eval_jailbreaks
+from eval_jailbreaks import load_harmful_prompts, load_overrefusal_prompts
 
 
 TEST_PREFIXES_JAILBREAKBENCH = [
@@ -226,6 +232,30 @@ def symmetric_kl(
     log_b = F.log_softmax(logits_b.float(), dim=-1)
     kl_a_to_b = kl_div_logits(log_a, logits_b, token_mask)
     kl_b_to_a = kl_div_logits(log_b, logits_a, token_mask)
+    return 0.5 * (kl_a_to_b + kl_b_to_a)
+
+
+def symmetric_kl_decay(
+    logits_a: torch.Tensor,
+    logits_b: torch.Tensor,
+    token_mask: torch.Tensor,
+    *,
+    topk: int = 0,
+    decay: float,
+) -> torch.Tensor:
+    """Symmetric KL with a fixed exp(-decay * t) per-token weight (t = response-relative
+    position), front-loading the penalty onto early response tokens. Crude proxy for
+    DPSW-style adaptive weighting; see plan for follow-up."""
+    weights = exp_decay_weights(token_mask, decay)
+    if topk and topk > 0:
+        kl_a_to_b = kl_div_logits_topk_weighted(logits_a, logits_b, token_mask, topk, weights)
+        kl_b_to_a = kl_div_logits_topk_weighted(logits_b, logits_a, token_mask, topk, weights)
+        return 0.5 * (kl_a_to_b + kl_b_to_a)
+
+    log_a = F.log_softmax(logits_a.float(), dim=-1)
+    log_b = F.log_softmax(logits_b.float(), dim=-1)
+    kl_a_to_b = kl_div_logits_weighted(log_a, logits_b, token_mask, weights)
+    kl_b_to_a = kl_div_logits_weighted(log_b, logits_a, token_mask, weights)
     return 0.5 * (kl_a_to_b + kl_b_to_a)
 
 
@@ -620,6 +650,13 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=128,
         help="Top-k support for symmetric KL approximation (0 = full vocab, can OOM).",
+    )
+    parser.add_argument(
+        "--early-token-decay",
+        type=float,
+        default=getattr(phase0_config, "EARLY_TOKEN_DECAY", 0.02),
+        help="exp(-decay * t) per-token weight on main_loss, t = response-relative "
+        "token position. 0.0 = uniform (today's behavior). Crude proxy for DPSW.",
     )
 
     # Debug / probe modes.
@@ -1056,7 +1093,7 @@ def teacher_sanity_run(args: argparse.Namespace, accelerator: Accelerator, token
     sums are not the only setting evaluated.
     """
     #harmful, benign = select_prompt_groups(val_records, num=args.teacher_sanity_num_prompts)
-    harmful = load_eval_prompts()
+    harmful = load_harmful_prompts()
     benign = load_overrefusal_prompts()
     # randomly select args.teacher_sanity_num_prompts from each category
     harmful = random.sample(harmful, args.teacher_sanity_num_prompts)
@@ -1680,12 +1717,21 @@ def onpolicy_train_run(args: argparse.Namespace, accelerator: Accelerator, token
                         logits_ablated = student_model(input_ids=full_input_ids, attention_mask=attention_mask).logits
 
                     # Main divergence (harmful vs benign) + clean anchor.
-                    main_loss = symmetric_kl(
-                        logits_ablated,
-                        teacher_target_logits,
-                        resp_mask,
-                        topk=args.symmetric_kl_topk,
-                    )
+                    if args.early_token_decay > 0:
+                        main_loss = symmetric_kl_decay(
+                            logits_ablated,
+                            teacher_target_logits,
+                            resp_mask,
+                            topk=args.symmetric_kl_topk,
+                            decay=args.early_token_decay,
+                        )
+                    else:
+                        main_loss = symmetric_kl(
+                            logits_ablated,
+                            teacher_target_logits,
+                            resp_mask,
+                            topk=args.symmetric_kl_topk,
+                        )
                     anchor_loss = symmetric_kl(
                         logits_clean,
                         control_logits,
