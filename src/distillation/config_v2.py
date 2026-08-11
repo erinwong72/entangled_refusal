@@ -12,7 +12,7 @@ DATA_ROOT = ROOT / "dataset" / "synthesized"
 TRAIN_PATH = DATA_ROOT / "train_sft.jsonl"
 VAL_PATH = DATA_ROOT / "validation_sft.jsonl"
 
-OUTPUT_ROOT = ROOT / "outputs" / "distillation" / "phase0_v2_entangled_refusal"
+OUTPUT_ROOT = ROOT / "outputs" / "distillation" / "v2_self_ce"
 
 SEED = 42
 NUM_EPOCHS = 1
@@ -37,15 +37,12 @@ PROMPT_FORMAT = "plain"  # "chat" | "plain"
 
 # Consistency / ablation intervention (disabled unless --consistency-weight > 0)
 DIRECTIONS_DIR = (
-    ROOT / "outputs" / "geometry_audit" / "pre_sft_base_no_ft" / "residual_directions"
+    ROOT / "outputs" / "geometry_audit" / "offline" / "post_sft_control_ce_global" / "residual_directions"
 )
 MAX_DIRECTIONS = 20
 N_ABLATE_DIRECTIONS = 1 # randomly sample from 20 but only ablate one when evaluating
-CONSISTENCY_WEIGHT = 0.0  # set >0 (e.g. 0.2) to enable
 SUBSET_MIN_SIZE = 1
 SUBSET_MAX_SIZE = 2  # for now max sample 2 directions # 0 → use all loaded directions as max
-CONSISTENCY_MUTUAL = True  # also KL(m2||m1)
-CONSISTENCY_TOPK = 128  # 0 = full vocab (OOM-prone on Qwen)
 
 # V2 intervention schedule / teacher distillation.
 CURRICULUM_WARMUP_STEPS = 500
@@ -59,7 +56,7 @@ TEACHER_PATH = None
 BENIGN_LOSS_WEIGHT = 1.0
 # Crude exp(-decay*t) per-token weighting on main_loss, t = response-relative position.
 # 0.0 = uniform (pre-existing behavior). Placeholder for DPSW-style adaptive weighting.
-EARLY_TOKEN_DECAY = 0.02
+EARLY_TOKEN_DECAY = 0 # not concentrated early enough
 # Teacher ActAdd (SafeSteer-style): one vector at its discovery layer, all tokens.
 TEACHER_STEERING_COEFF = 1.0
 TEACHER_STEER_K = 1
