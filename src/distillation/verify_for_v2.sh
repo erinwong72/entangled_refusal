@@ -1,5 +1,5 @@
 #!/bin/bash
-# teacher sanity, checking top k directions
+# teacher sanity, making sure teacher out-refuses student by a significant margin
 # python train_v2.py --run-mode teacher_sanity \
 #   --student-path /home/kiddoray/erin/entangled_refusal/outputs/distillation/phase0_control_ce_base/final \
 #   --teacher-control-path /home/kiddoray/erin/entangled_refusal/outputs/distillation/phase0_control_ce_base/final \
@@ -16,6 +16,7 @@ python train_v2.py --run-mode teacher_sanity \
   --directions-dir /home/kiddoray/erin/entangled_refusal/outputs/geometry_audit/offline/post_sft_control_ce_global/residual_directions \
   --teacher-steer-k 1 --teacher-sanity-steer-ks 1 --teacher-steering-coeff 1 \
   --teacher-sanity-num-prompts 32 \
+  --use-raw-steering-magnitude \
   --output-dir /home/kiddoray/erin/entangled_refusal/outputs/distillation/v2_self_ce/teacher_sanity/offline/offline_32_raw_dir
 
 # localization probe - offline directions
