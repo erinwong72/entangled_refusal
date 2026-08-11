@@ -4,10 +4,10 @@
 CUDA_VISIBLE_DEVICES=1 python run_geometry_audit.py \
   --model_path ../../outputs/distillation/phase0_control_ce_base/final \
   --checkpoint_label post_sft_control_ce_global \
-  --discovery_mode offline_raw \
+  --discovery_mode offline \
   --novelty_weight 0.3 \
   --max_steps 20 \
-  #--resume 2
+  --resume 3
   # --eval_ablation activation_global \
   # --asr_during_discovery \
   # --asr_method substring_matching \
