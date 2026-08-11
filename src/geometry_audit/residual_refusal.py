@@ -302,12 +302,25 @@ def score_step_candidates(
         # only on these few candidates, then fold it into the final ranking.
         harmful_bundle = tokenized_splits["probe_test"]["harmful"]
         harmless_bundle = tokenized_splits["probe_test"]["benign"]
-        potencies = [
-            evaluate_offline_steering_potency(
-                model, row, harmful_bundle, harmless_bundle, previous_candidates=previous_candidates,
-            )
-            for _, row in top_candidates.iterrows()
-        ]
+        potencies = []
+        for _, row in top_candidates.iterrows():
+            try:
+                potencies.append(
+                    evaluate_offline_steering_potency(
+                        model, row, harmful_bundle, harmless_bundle, previous_candidates=previous_candidates,
+                    )
+                )
+            except ValueError as exc:
+                # probe_test can have fewer/shorter prompts than the probe_train/valid
+                # splits build_candidate_table filtered on, so a candidate's rel_pos can
+                # still lack enough tokens here (VALID_TOKEN_MIN_COUNT). Don't let one
+                # candidate's insufficient test-split sample crash the whole run — treat
+                # potency as unknown/neutral (0.0 cosine) rather than skipping ranking.
+                print(
+                    f"WARNING: steering-potency check failed for layer={int(row['layer'])} "
+                    f"rel_pos={int(row['rel_pos'])}: {exc}. Using neutral potency=0.0."
+                )
+                potencies.append(0.0)
         top_candidates = top_candidates.reset_index(drop=True).copy()
         top_candidates["steering_potency"] = potencies
         # cosine in [-1, 1] -> [0, 1] so a direction with negative/no steering effect
