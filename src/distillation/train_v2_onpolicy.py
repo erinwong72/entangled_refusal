@@ -1796,8 +1796,10 @@ def onpolicy_train_run(args: argparse.Namespace, accelerator: Accelerator, token
                     with ablation_controller.ablate(basis.to(accelerator.device), layers=layers, token_mask=token_mask_full):
                         logits_ablated = student_model(input_ids=full_input_ids, attention_mask=attention_mask).logits
 
-                    # Main divergence (harmful vs benign) + clean anchor.
-                    if args.early_token_decay > 0:
+                    # Main divergence: harmful uses early-token-decayed weighting (soft
+                    # localization); benign uses dense (undecayed) weighting so supervision
+                    # doesn't fall off over the response and drift benign behavior.
+                    if is_harmful and args.early_token_decay > 0:
                         main_loss = symmetric_kl_decay(
                             logits_ablated,
                             teacher_target_logits,
